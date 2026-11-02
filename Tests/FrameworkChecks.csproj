@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="TileVisualHost\**\*.cs" />
+    <Compile Remove="SharedArt\**\*.cs" />
     <ProjectReference Include="..\ModdingTools.csproj" />
     <Reference Include="Mono.Cecil">
       <HintPath>$(SilverpineGameDir)\BepInEx\core\Mono.Cecil.dll</HintPath>

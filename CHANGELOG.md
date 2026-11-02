@@ -2,6 +2,20 @@
 
 Created by Saelac and ChatGPT.
 
+## 1.13.1
+
+- Adds SharedArtApi.Delete and SharedArtLibrary.Delete, returning deletion
+  counts and a recovery directory. Only the selected entry and its unshared
+  images are removed; pack copies, source models and unrelated files remain.
+- Copies the entry and available views to ArtLibrary/trash before deletion.
+  Shared images remain active for other entries; recovery copies are not purged.
+- Rejects malformed/unsupported manifests and unsafe paths before removing
+  files. Serializes framework publishing, pack copying and deletion in-process.
+- Adds an in-memory shared-art revision token so consumers can refresh cached
+  entries and thumbnails across mods without continuously scanning the disk.
+- Adds isolated shared-art safety/regression checks and consumer guidance.
+  Existing public APIs, library schema and both plugin GUIDs are preserved.
+
 ## 1.13.0
 
 - Adds framework-owned shared artwork at BepInEx/shared/ArtLibrary, usable by

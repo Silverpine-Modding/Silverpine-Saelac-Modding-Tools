@@ -4,7 +4,7 @@ Shared BepInEx framework services for extensible Silverpine mods.
 
 Created by **Saelac and ChatGPT**.
 
-**Current version:** 1.13.0
+**Current version:** 1.13.1
 
 ## Shared art library (1.13.0)
 
@@ -16,12 +16,78 @@ of Custom Item Loader. Any mod can use `Silverpine.ModdingTools.SharedArtApi`:
 - `CopyViewToPack(id, packDirectory, view)` imports a view into a self-contained pack.
 - `ImportImage(source, packDirectory)` imports collision-safe, content-addressed art.
 - `Publish(originalName, sourceFileName, png)` publishes a single-view asset.
+- `Delete(id)` (1.13.1+) removes an entry and its exclusively used images,
+  after making a recovery copy. Images used by other entries are retained.
+- `Revision` (1.13.1+) is an in-memory change token for refreshing cached lists
+  after any mod publishes or deletes artwork through the framework.
 
 `SharedArtLibrary` also exposes the existing version-1 manifest operations,
 including four-view publishing, original GLB-name extraction and `CopyToPack`.
 Existing CIL library entries remain compatible; no migration or deletion is
 required. The framework supplies Newtonsoft.Json alongside its DLL, so using
 the library never requires CIL to be installed. `Root` is framework-owned.
+
+### Deleting shared artwork (1.13.1+)
+
+Require Modding Tools **1.13.1 or newer** in a consumer's `BepInDependency`
+before calling the new API. Show the user a confirmation first. This affects
+the shared catalog for **all** mods, not just the caller's own menu:
+
+```csharp
+// Call only after the user confirms the selected entry's deletion.
+// selectedArt.Id comes from SharedArtApi.GetEntries().
+try
+{
+    SharedArtDeleteResult result = SharedArtApi.Delete(selectedArt.Id);
+    if (result.Deleted)
+        Logger.LogInfo($"Removed shared artwork; recovery copy: {result.RecoveryDirectory}");
+    // Refresh your list and release any cached thumbnails for the removed entry.
+}
+catch (System.Exception error)
+{
+    Logger.LogWarning("Shared artwork could not be deleted: " + error.Message);
+}
+```
+
+`SharedArtLibrary.Delete(id)` offers the same operation. The returned result has
+`Deleted`, `DeletedImageCount`, `SharedImageCount`, and `RecoveryDirectory`.
+An already-absent ID returns `Deleted = false` without creating files. Invalid
+IDs throw `ArgumentException`; invalid/unknown manifests or unsafe paths throw
+`InvalidDataException`; filesystem permission/access failures are reported to
+the caller. No deletion occurs if validation or the recovery copy fails.
+
+- Only the selected entry and its unshared `images/<hash>.png` files are removed.
+  Repeated views count as one image. Unrelated files and `models/` are untouched.
+- Copies previously imported into packs remain independent and unchanged.
+  Direct `GetViewPath` consumers must stop using the selected shared asset;
+  there is no reference tracking for paths or textures retained by other mods.
+- The complete available entry is copied to
+  `BepInEx/shared/ArtLibrary/trash/<entry-id>-<unique-id>/` before removal,
+  including any images still shared with other entries. Missing images cannot
+  be recovered, but their entry metadata can still be removed and backed up.
+- To undo, close the game and copy that recovery folder's `entries/` and
+  `images/` contents back into the corresponding library folders. Preserve
+  existing files; compare any conflicting contents instead of overwriting them.
+  Recovery copies are not automatically purged, so this removes assets from
+  the active catalog but is **not** a disk-space cleanup operation.
+- Malformed, unsupported, mismatched, or unreadable catalog records block
+  deletion. Skipping such records could incorrectly classify a shared image
+  as unused. Junctions/symlinks are refused. An interrupted removal reports the
+  recovery directory; originals may be partly removed, but the copy is intact.
+- Publishing, copying into packs, and deletion through these APIs are serialized
+  within the running process. Do not modify library files externally or from
+  another game process during the operation. There is no continuous cleanup scan.
+
+Existing consumers need no updates unless they want to expose deletion.
+Explicitly publishing or indexing pack artwork can add deleted art again.
+
+For a library browser, record `SharedArtApi.Revision` **before** loading its
+entries. When that value changes, reload the list and release old thumbnails.
+For IMGUI, do this at the next `EventType.Layout`, not midway through drawing.
+Reading the token performs no filesystem scan; it changes for low-level
+`SharedArtLibrary.Publish/Delete` calls too. It is not persisted and does not
+detect external file edits, so retain a manual Refresh action. Item Loader,
+Enemy Loader and Growables use this mechanism for their shared-library screens.
 
 `ModToolSession.EscapeHandler` optionally lets a mod GUI handle Escape for
 unsaved-change prompts or picker/drag cancellation. Return true to keep the
@@ -154,19 +220,19 @@ Silverpine.ModdingTools
 Framework API version documented here:
 
 ```text
-ModdingTools 1.13.0
+ModdingTools 1.13.1
 ```
 
 ## Installation
 
 1. Install BepInEx 5 for Silverpine.
-2. Download and extract `ModdingTools-1.13.0.zip` from the GitHub release.
+2. Download and extract `ModdingTools-1.13.1.zip` from the GitHub release.
 3. Place the extracted files together under
    `BepInEx/plugins/ModdingTools/`.
 4. Remove older duplicate copies of `ModdingTools.dll` elsewhere under
    `BepInEx/plugins/`.
-5. Start Silverpine and confirm BepInEx loads **Modding Tools Menu 1.13.0** and
-   **Modding Tools Legacy GUID Compatibility 1.13.0**.
+5. Start Silverpine and confirm BepInEx loads **Modding Tools Menu 1.13.1** and
+   **Modding Tools Legacy GUID Compatibility 1.13.1**.
 
 The complete ZIP contains `ModdingTools.dll`, the shared
 `Newtonsoft.Json.dll`, this README, and the Silverpine plugin-lifetime

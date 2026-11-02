@@ -9,6 +9,10 @@ namespace Silverpine.ModdingTools;
 /// <summary>Framework-owned, content-addressed artwork for any mod. No Custom Item Loader dependency.</summary>
 public static class SharedArtApi
 {
+    /// <summary>Process-local change token. Compare for inequality to refresh lists;
+    /// reading this property performs no disk access. External file edits require manual refresh.</summary>
+    public static long Revision => SharedArtLibrary.Revision;
+
     public static IReadOnlyList<SharedArtInfo> GetEntries() => SharedArtLibrary.ReadEntries(
         message => Plugin.Log.LogWarning("Shared art: " + message)).Select(e => new SharedArtInfo(e)).ToArray();
 
@@ -20,8 +24,17 @@ public static class SharedArtApi
     }
 
     /// <summary>Copies one view into the destination pack; no dependency on the library remains.</summary>
-    public static string CopyViewToPack(string id, string packDirectory, int view = 0) =>
-        ImportImage(GetViewPath(id, view), packDirectory);
+    public static string CopyViewToPack(string id, string packDirectory, int view = 0)
+    {
+        lock (SharedArtLibrary.Sync) return ImportImage(GetViewPath(id, view), packDirectory);
+    }
+
+    /// <summary>
+    /// Deletes an entry after making a recovery copy; retains images used by
+    /// other entries and all pack copies. Confirm with the user before calling.
+    /// Direct library-path consumers must stop using the selected asset first.
+    /// </summary>
+    public static SharedArtDeleteResult Delete(string id) => SharedArtLibrary.Delete(id);
 
     /// <summary>Never replaces existing assets, even when source basenames collide.</summary>
     public static string ImportImage(string source, string packDirectory)
