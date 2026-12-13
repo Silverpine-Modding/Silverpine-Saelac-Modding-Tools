@@ -4,7 +4,208 @@ Shared BepInEx framework services for extensible Silverpine mods.
 
 Created by **Saelac and ChatGPT**.
 
-**Current version:** 1.13.1
+**Current version:** 1.15.0
+
+## Recognizing racial traits on NPCs (1.15.0+)
+
+Register the effect once using `ModContext.RegisterRacialTrait<T>`. Existing 1.14 registrations also work. The framework matches the exact `RacialId` stored in the NPC's linked playerSILC, active registered effects on the NPC, and any enabled `NpcRacialTraitSource` components on that NPC. Overlapping sources contribute the trait once. An unavailable provider's ID can resolve again when its registration returns.
+
+```csharp
+var scales = context.RegisterRacialTrait<StoneSkin>(new RacialTraitDefinition
+{
+    Id = "stone-skin",
+    NpcModifiers = new NpcRacialModifiers { NormalArmor = 2 },
+    NpcDescription = "%NAME% has naturally armored skin.",
+    NpcVisibleDescription = "%NAME% has visible stone scales."
+});
+```
+
+- Read an NPC's active registrations with `RacialTraits.GetForNpc(npc)`. Use `RacialTraits.HasTrait<StoneSkin>(wearer)` in a gameplay hook, or `RacialTraits.HasTrait(wearer, scales.RacialId)` to query a trait by ID across mods. Both accept the actual wearer's GameObject, including the player. Use these APIs on the Unity main thread.
+- A mod that owns a separate NPC format can attach its own `NpcRacialTraitSource` to the NPC and add registered IDs to its `RacialIds` list. For example, during NPC setup, use `var source = npc.gameObject.AddComponent<NpcRacialTraitSource>();` followed by `source.RacialIds.Add(scales.RacialId);`. Restore that component's selections when your mod spawns or loads the NPC. Disabling or removing your component withdraws its contribution. Membership queries read the current assignment immediately. Companion Party refreshes cached stats on the next game turn, gear recalculation or registry change.
+- Companion Party adds signed health, energy, capacity, attack and armor modifiers to the wearer's equipment stats. Boolean modifiers can opt into native-style night vision, claws, bioluminescence, slowness and cold weakness. Custom actions can query membership directly. The framework never invokes a player status callback to recognize an NPC selection.
+- `NpcDescription` supplies the speaker's knowledge. `NpcVisibleDescription` supplies what nearby observers can perceive. Both accept `%NAME%`. Companion Party falls back to the registered name and description for the speaker. An omitted observer description keeps that detail private.
+
+## Custom player racial traits (1.14.0+)
+
+Mods can add selectable racial traits to Silverpine's **custom-player creation
+screen**, alongside the built-in traits. They appear in saved custom-character
+definitions and the main menu's racial preview, then apply when the player starts
+with that character. Registering a trait does **not** automatically grant it to
+every character, modify built-in character presets, or add NPC racial behavior.
+
+Use `Silverpine.ModdingTools.RacialTraits.Register<T>(ownerId, definition)` or
+`ModContext.RegisterRacialTrait<T>(definition)`, where `T : StatusEffect, new()`.
+Each trait needs a distinct custom effect class with a public parameterless
+constructor. No `Racial_` class-name convention or consumer Harmony patches are
+needed. `Name`, `Description` and `SpriteName` come from that class.
+
+Use a BepInEx/Unity plugin project and reference both the framework and game
+types. `SilverpineGameDir` below can be absolute or relative to your project;
+replace its placeholder with your own installation path:
+
+```xml
+<PropertyGroup>
+  <SilverpineGameDir>path\to\Silverpine</SilverpineGameDir>
+</PropertyGroup>
+<ItemGroup>
+  <Reference Include="ModdingTools">
+    <HintPath>$(SilverpineGameDir)\BepInEx\plugins\ModdingTools\ModdingTools.dll</HintPath>
+    <Private>false</Private>
+  </Reference>
+  <Reference Include="Assembly-CSharp">
+    <HintPath>$(SilverpineGameDir)\Silverpine_Data\Managed\Assembly-CSharp.dll</HintPath>
+    <Private>false</Private>
+  </Reference>
+</ItemGroup>
+```
+
+Keep the project's existing BepInEx and Unity references. Do not distribute the
+game's assemblies. Player-only racial registration requires
+`Saelac.Silverpine.ModdingTools` **1.14.0** or later. This complete example also
+uses NPC metadata, so it declares **1.15.0** as its minimum. Put it in that
+consumer plugin project (also provided in `Examples/RacialTraits.cs`):
+
+```csharp
+#nullable enable
+using BepInEx;
+using Silverpine.ModdingTools;
+
+[BepInPlugin(Id, "Example Racial Traits", "1.0.0")]
+[BepInDependency("Saelac.Silverpine.ModdingTools", "1.15.0")]
+public sealed class ExampleTraitPlugin : BaseUnityPlugin
+{
+    public const string Id = "example.racialtraits";
+    private ModContext? context;
+
+    private void Awake()
+    {
+        context = new ModContext(Id, "Example Racial Traits");
+        RacialTraitRegistration trait = context.RegisterRacialTrait<StoneSkin>(
+            new RacialTraitDefinition
+            {
+                Id = "stone-skin", // ModContext adds the owner prefix.
+                NpcModifiers = new NpcRacialModifiers { NormalArmor = 2 },
+                NpcDescription = "%NAME% has naturally armored skin.",
+                Order = 100,
+                ShowInStatusDisplay = false // Default; true enables a gameplay status icon.
+                // Icon = mySprite; // Optional caller-owned Unity Sprite.
+            });
+        // The creator saves trait.RacialId when the user selects this choice.
+        // For a definition generated in code: definition.racials.Add(trait.RacialId);
+    }
+    // Do not dispose context in the BepInEx bootstrap host's OnDestroy.
+}
+
+public sealed class StoneSkin : StatusEffect
+{
+    public override string Name => "Stone Skin";
+    public override string Description => "+2 normal armor.";
+    public override string SpriteName => "thickskin";
+    public override void OnApply() =>
+        Player.Instance.damagable.armorValues[DamageType.Normal] += 2;
+    public override void OnExpire() =>
+        Player.Instance.damagable.armorValues[DamageType.Normal] -= 2;
+}
+```
+
+### Identity, selection and lifetime
+
+- `RacialTraitDefinition` has `Id`, `Order` (default `0`), optional `Icon`, and
+  `ShowInStatusDisplay` (default `false`).
+  Custom choices follow the native choices, sorted by order then ID. Native
+  choices, tooltips and selection behavior are retained. `Icon` is also used
+  in the racial preview/status display; otherwise `SpriteName` resolves the
+  native `Sprites/StatusEffect/sprite_statuseffect_<name>` resource.
+- Registered racial traits are **hidden from the gameplay status display by
+  default**, independent of their C# class names. Set `ShowInStatusDisplay = true`
+  to opt in, even for classes with `Racial` in their names. This only controls
+  gameplay status icons: choices, tooltips and racial previews in character
+  creation remain visible. Hidden traits still apply, receive turn callbacks,
+  expire normally and save/load normally. Native/unregistered effects keep the
+  game's original visibility rules; unavailable-provider placeholders stay hidden.
+  Re-registering updated visibility takes effect on the next native status redraw,
+  which also releases any previously displayed row through the normal UI pool.
+- With the static API, supply a fully qualified ID starting with `ownerId + "."`,
+  for example `example.racialtraits.stone-skin`. IDs are case-sensitive, at most
+  200 ASCII letters/digits/dots/hyphens/underscores. Keep them stable across updates.
+- `RacialTraitRegistration` exposes `OwnerId`, `Id`, `RacialId`, `EffectType`,
+  `IsRegistered`, `Unregister()` and `Dispose()`. `RacialTraits.GetRegistered()`
+  returns an ordered snapshot of active registrations.
+- **Store `RacialId`, never the display name or CLR class name**, in
+  `CustomContentDefinition_PlayerCharacter.racials`. For the example it is
+  `modtools.racial:example.racialtraits.stone-skin`. The creator handles this
+  automatically. Multiple mods may use identical display names without mixing
+  up their selections. Do not place custom IDs on unrelated native racial lists.
+- Register on Unity's main thread in plugin `Awake`, before character definitions
+  are used. Constructor and metadata getters must be side-effect free and work
+  before `Player.Instance` exists. Put gameplay changes in the normal effect
+  callbacks (`OnApply`, `OnExpire`, turn callbacks), not the constructor.
+- Keep the context/registration and any supplied icon alive for the process
+  lifetime. Silverpine destroys BepInEx bootstrap objects during startup; that is
+  **not** a request to unregister. Explicit disposal removes future choices but
+  does not remove an already applied effect or rewrite existing definitions.
+  Reopening the creator refreshes the choices; no per-frame discovery is used.
+- Re-registering the same owner/ID/type replaces its metadata. Old handles cannot
+  remove the replacement. An ID/type remains reserved for that identity after
+  disposal so existing effects can still be saved safely.
+
+### Saved traits and missing providers
+
+The framework resolves custom IDs for native character previews, new-game trait
+application and the game's existing custom-character reconciliation on loading.
+Custom effects use their own `Serialize(BinaryWriter)` and
+`Deserialize(BinaryReader)` methods. The inherited methods save duration; for
+additional fields, override both, call base, and use a versioned layout (for
+example `VersionSafeStorage`) that can read your older payloads.
+
+Native loading attaches `target` **after** deserializing effects and does not run
+`OnApply` again. Do not use `target` inside `Deserialize`, and do not re-add bonuses
+that the game already saved. Mods are responsible for their gameplay callbacks
+and for safely restoring any non-serialized runtime subscriptions/resources.
+
+Custom traits are framed by stable ID and owner inside the native status-effects
+blob, after its unchanged ordinary-effect list. They are stored in memory until
+the game saves; no separate trait file is continuously written. Existing saves
+and vanilla-only status lists keep their native encoding. Limits are 1 MiB per
+trait, 1,024 custom records and 16 MiB of custom payload per target.
+
+If a provider is missing, its saved payload is kept in an inactive placeholder,
+including across resaves while this framework version is installed. A broken
+custom deserializer also retains the original payload. Reinstall/fix the provider
+and reload the save to restore its behavior. Missing selections remain visible
+in the custom creator and are not silently removed from definitions.
+
+This preserves data; it does **not** undo bonuses already saved in native player
+stats or make playing without a required mod equivalent to having it installed.
+Restore missing providers before playing/resaving whenever possible. Keep a save
+backup: loading and resaving with the **framework itself missing or downgraded**
+can discard custom traits, since older readers do not retain this extension.
+
+Framework Status reports the independent `character.racial-traits` feature.
+Its native hooks install together and roll back together on an unsupported game
+layout. Existing menu/audio/construction APIs and both framework plugin GUIDs
+are unchanged; old mods do not need an update unless they use this new API.
+
+From the framework source directory, run the isolated checks with:
+
+```powershell
+dotnet run --project Tests/RacialTraits/RacialTraitChecks.csproj -c Release -- "<Silverpine installation directory>"
+```
+
+These check registration, save round-trips, missing/broken providers, native hook
+contracts and transpilers against the installed game assembly. The consumer
+example is compiled as part of this project. To also install the actual hooks
+and exercise native saves in an isolated copy of the game's Mono runtime:
+
+```powershell
+dotnet build -c Release
+dotnet build Tests/RacialTraits/MonoRuntime/RacialTraits.Mono.csproj -c Release
+dotnet run --project Tests/RacialTraits/MonoRuntime/Host/Host.csproj -c Release -- "<Silverpine installation directory>" "Tests/RacialTraits/MonoRuntime/bin/Release/net48/RacialTraits.Mono.exe"
+```
+
+The embedded test host has no Unity graphics engine; unresolved Unity internal
+call warnings can occur there. Live GUI rendering and clicks still require an
+in-game check. Neither test suite changes installed definitions or player saves.
 
 ## Shared art library (1.13.0)
 

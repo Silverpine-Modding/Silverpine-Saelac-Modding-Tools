@@ -57,6 +57,12 @@ public sealed class ModContext : IDisposable
         var copy = definition.Snapshot(); copy.Id = Id(copy.Id);
         return Track(DialoguePromptTransforms.Register(OwnerId, copy));
     }
+    public RacialTraitRegistration RegisterRacialTrait<T>(RacialTraitDefinition definition) where T : StatusEffect, new()
+    {
+        if (definition == null) throw new ArgumentNullException(nameof(definition));
+        var copy = definition.Snapshot(); copy.Id = Id(copy.Id);
+        return Track(RacialTraits.Register<T>(OwnerId, copy));
+    }
     public AudioClipRegistration RegisterClip(string id, AudioClip clip, bool destroyOnUnregister = false) =>
         Track(ModAudio.RegisterClip(OwnerId, Id(id), clip, destroyOnUnregister));
     public async Task<AudioClipRegistration> LoadClipAsync(string id, string path,

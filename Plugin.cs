@@ -20,7 +20,7 @@ public sealed class Plugin : BaseUnityPlugin
     public const string PluginGuid = "Saelac.Silverpine.ModdingTools";
     public const string LegacyPluginGuid = "renegadex.silverpine.moddingtools";
     public const string PluginName = "Modding Tools Menu";
-    public const string PluginVersion = "1.13.1";
+    public const string PluginVersion = "1.15.0";
 
     internal static ManualLogSource Log = null!;
     internal static ConfigEntry<KeyCode> InventoryModsShortcut = null!;
@@ -87,6 +87,9 @@ public sealed class Plugin : BaseUnityPlugin
         FrameworkDiagnostics.InstallPatches("dialogue.prompts", typeof(DialoguePromptHistoryPatch),
             typeof(DialoguePromptWorldLorePatch), typeof(DialoguePromptEnvironmentPatch));
         FrameworkDiagnostics.InstallPatches("save-data", typeof(ModSaveLoadPatch), typeof(ModSaveWritePatch), typeof(ModSaveNewGamePatch));
+        FrameworkDiagnostics.InstallPatches("character.racial-traits", typeof(RacialTraitSavePatch), typeof(RacialTraitLoadPatch),
+            typeof(RacialTraitResolvePatch), typeof(RacialTraitIdPatch), typeof(RacialTraitReconcilePatch),
+            typeof(RacialTraitCreatorPatch), typeof(RacialTraitCreatorOpenPatch), typeof(RacialTraitIconPatch), typeof(RacialTraitStatusDisplayPatch));
         FrameworkDiagnostics.InstallPatches("audio.dialogue", typeof(DialogueAudioEventPatch));
         FrameworkDiagnostics.Initialize("audio", () =>
         {

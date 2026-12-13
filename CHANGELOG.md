@@ -2,6 +2,27 @@
 
 Created by Saelac and ChatGPT.
 
+## 1.15.0
+
+- Exposes NPC racial membership by stable ID and effect type, including linked character definitions, mod-owned NPC components and active registered effects.
+- Adds optional NPC stat modifiers, speaker and observer descriptions, and registration revision tracking. Existing trait registrations participate automatically.
+
+## 1.14.0
+
+- Adds RacialTraits.Register<T> and ModContext.RegisterRacialTrait<T> for
+  selectable custom racial traits in the native custom-player creator.
+- Uses stable owner-qualified IDs for selection, saved character definitions,
+  previews and new-game application; supports optional custom icons and ordering.
+- Hides registered traits from gameplay status icons by default, with an optional
+  ShowInStatusDisplay opt-in independent of CLR class names. Creator previews,
+  native effect visibility, gameplay callbacks and persistence remain unchanged.
+- Adds framed trait persistence alongside unchanged native status-effect data.
+  Missing providers and failed custom restores retain inactive recoverable data.
+- Includes native load reconciliation, exact-registration cleanup, bounded
+  payload validation, a standalone consumer example and regression checks.
+- Preserves existing public APIs and plugin GUIDs. Native hooks install as the
+  independent character.racial-traits feature; existing consumers need no update.
+
 ## 1.13.1
 
 - Adds SharedArtApi.Delete and SharedArtLibrary.Delete, returning deletion
