@@ -2,6 +2,25 @@
 
 Created by Saelac and ChatGPT.
 
+## 1.15.1
+
+- Fixes reentrant Escape cleanup, blocks unintended turns while typing, and
+  restores the Mods tab and input lock after a world picker.
+  Inventory search reuses buttons; construction search
+  and scrolling reuse sorted results and draw only nearby cards.
+- Retains music rules across runtime replacement, retires finished requests,
+  and reduces repeated mixer, volume, cue, and settings work.
+- Keeps dialogue permissions tied to their own buttons and isolates failing
+  dialogue transforms from the original conversation and other providers.
+- Prevents stale companion data on reused slots, defers mid-load restores,
+  and keeps recovery copies per affected save. Prefab restoration uses the
+  source template without a second walk through the loaded world.
+- Reduces temporary allocations for racial traits, water edges and batched
+  tile refreshes. Shared artwork resolves directly by ID and pack copies
+  recheck their source paths before writing.
+- Excludes staged examples from builds. Preserves both plugin GUIDs and the
+  1.15.0 public API. Adds regression and headless Mono hook checks.
+
 ## 1.15.0
 
 - Exposes NPC racial membership by stable ID and effect type, including linked character definitions, mod-owned NPC components and active registered effects.

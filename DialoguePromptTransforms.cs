@@ -88,6 +88,12 @@ public static class DialoguePromptTransforms
         string,
         DialoguePromptTransformRegistration> Registrations =
             new(StringComparer.OrdinalIgnoreCase);
+    private static DialoguePromptTransformRegistration[]? ordered;
+    private static DialoguePromptTransformRegistration[] Ordered => ordered ??=
+        Registrations.Values.OrderBy(value => value.Definition.Order)
+            .ThenBy(value => value.Id, StringComparer.OrdinalIgnoreCase).ToArray();
+    internal static bool HasText => Ordered.Any(value => value.Definition.TransformText != null);
+    internal static bool HasHistory => Ordered.Any(value => value.Definition.TransformHistory != null);
 
     public static DialoguePromptTransformRegistration Register(
         string ownerId,
@@ -111,6 +117,7 @@ public static class DialoguePromptTransforms
             ownerId,
             snapshot);
         Registrations[snapshot.Id] = registration;
+        ordered = null;
         return registration;
     }
 
@@ -141,6 +148,7 @@ public static class DialoguePromptTransforms
     {
         if (!IsExactRegistration(registration))
             return false;
+        ordered = null;
         return Registrations.Remove(registration.Id);
     }
 
@@ -149,9 +157,11 @@ public static class DialoguePromptTransforms
         IEnumerable<NeuralNPC.DialogElement> source)
     {
         var context = new DialoguePromptContext(npc);
-        List<NeuralNPC.DialogElement> current = CloneHistory(source);
+        // Silverpine clones the history itself. Make a private working copy
+        // only for a participating transform, and commit it only on success.
+        List<NeuralNPC.DialogElement> current = source as List<NeuralNPC.DialogElement> ?? CloneHistory(source);
         foreach (DialoguePromptTransformRegistration registration in
-                 GetActive(context))
+                 GetActive(context, history: true))
         {
             if (registration.Definition.TransformHistory == null)
                 continue;
@@ -160,7 +170,7 @@ public static class DialoguePromptTransforms
                 IEnumerable<NeuralNPC.DialogElement>? transformed =
                     registration.Definition.TransformHistory(
                         context,
-                        current.AsReadOnly());
+                        CloneHistory(current).AsReadOnly());
                 if (transformed == null)
                     throw new InvalidOperationException(
                         "The history transform returned null.");
@@ -182,7 +192,7 @@ public static class DialoguePromptTransforms
         var context = new DialoguePromptContext(npc);
         string current = source ?? "";
         foreach (DialoguePromptTransformRegistration registration in
-                 GetActive(context))
+                 GetActive(context, history: false))
         {
             if (registration.Definition.TransformText == null)
                 continue;
@@ -211,27 +221,25 @@ public static class DialoguePromptTransforms
         return ApplyText(npc, section, source);
     }
 
-    private static DialoguePromptTransformRegistration[] GetActive(
-        DialoguePromptContext context)
+    private static IEnumerable<DialoguePromptTransformRegistration> GetActive(
+        DialoguePromptContext context, bool history)
     {
-        var active = new List<DialoguePromptTransformRegistration>();
-        foreach (DialoguePromptTransformRegistration registration in
-                 Registrations.Values
-                     .OrderBy(value => value.Definition.Order)
-                     .ThenBy(value => value.Id, StringComparer.OrdinalIgnoreCase))
+        foreach (var registration in Ordered)
         {
+            var definition = registration.Definition;
+            if (!registration.IsRegistered || (history ? definition.TransformHistory == null : definition.TransformText == null))
+                continue;
             try
             {
-                if (registration.Definition.IsActive == null ||
-                    registration.Definition.IsActive(context))
-                    active.Add(registration);
+                if (definition.IsActive != null && !definition.IsActive(context)) continue;
             }
             catch (Exception exception)
             {
                 LogFailure(registration, "activation", exception);
+                continue;
             }
+            if (registration.IsRegistered) yield return registration;
         }
-        return active.ToArray();
     }
 
     private static List<NeuralNPC.DialogElement> CloneHistory(
@@ -286,7 +294,8 @@ public static class DialoguePromptTransforms
         string stage,
         Exception exception)
     {
-        Plugin.Log.LogError(
+        FrameworkDiagnostics.Report(registration.OwnerId, "prompt " + stage + " " + registration.Id, exception);
+        Plugin.Log?.LogError(
             $"Dialogue prompt transform '{registration.Id}' owned by " +
             $"'{registration.OwnerId}' failed during {stage}: {exception}");
     }
@@ -299,6 +308,7 @@ internal static class DialoguePromptHistoryPatch
         NeuralNPC __instance,
         ref List<NeuralNPC.DialogElement> targetDialogElements)
     {
+        if (!DialoguePromptTransforms.HasHistory) return;
         targetDialogElements = DialoguePromptTransforms.ApplyHistory(
             __instance,
             targetDialogElements);
@@ -310,6 +320,7 @@ internal static class DialoguePromptWorldLorePatch
 {
     private static void Postfix(NeuralNPC __instance, ref string __result)
     {
+        if (!DialoguePromptTransforms.HasText) return;
         __result = DialoguePromptTransforms.ApplyText(
             __instance,
             DialoguePromptTextSection.WorldLore,
@@ -324,6 +335,7 @@ internal static class DialoguePromptEnvironmentPatch
         NeuralNPC __instance,
         ref Task<string> __result)
     {
+        if (!DialoguePromptTransforms.HasText) return;
         __result = DialoguePromptTransforms.ApplyTextAsync(
             __instance,
             DialoguePromptTextSection.Environment,

@@ -8,5 +8,6 @@
   <ItemGroup>
     <Compile Include="../../ModTileVisuals.cs" Link="ModTileVisuals.cs" />
     <Compile Include="../../FrameworkRuntime.cs" Link="FrameworkRuntime.cs" />
+    <Compile Include="../../SerializablePrefabs.cs" Link="SerializablePrefabs.cs" />
   </ItemGroup>
 </Project>

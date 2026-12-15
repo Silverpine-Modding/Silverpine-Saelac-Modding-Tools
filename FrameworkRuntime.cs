@@ -12,6 +12,7 @@ internal sealed class FrameworkRuntime : MonoBehaviour
     private static FrameworkRuntime? instance;
     private static bool subscribed;
     private static bool quitting;
+    internal static bool RestorePending { get; private set; }
     private float nextCheck;
 
     internal static void Initialize()
@@ -34,10 +35,17 @@ internal sealed class FrameworkRuntime : MonoBehaviour
         return instance;
     }
 
-    private static void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+    private static void OnSceneLoaded(Scene scene, LoadSceneMode mode) => RestoreServices();
+
+    internal static void RestoreServices()
     {
+        RestorePending = false;
         if (!quitting)
-            FrameworkDiagnostics.Invoke(Plugin.PluginGuid, "restore framework runtime", () => EnsureHost());
+            FrameworkDiagnostics.Invoke(Plugin.PluginGuid, "restore framework runtime", () =>
+            {
+                EnsureHost();
+                ModAudio.Runtime?.EnsureHost();
+            });
     }
 
     private void Awake() => instance = this;
@@ -49,7 +57,11 @@ internal sealed class FrameworkRuntime : MonoBehaviour
         // Object-local cleanup only. Never remove persistent API hooks here,
         // and never create a replacement from inside Unity's destruction loop.
         ModTileVisuals.ReleaseHost(this);
-        if (ReferenceEquals(instance, this)) instance = null;
+        if (ReferenceEquals(instance, this))
+        {
+            instance = null;
+            RestorePending = !quitting;
+        }
     }
 
     private void Update()

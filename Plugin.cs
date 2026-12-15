@@ -20,7 +20,7 @@ public sealed class Plugin : BaseUnityPlugin
     public const string PluginGuid = "Saelac.Silverpine.ModdingTools";
     public const string LegacyPluginGuid = "renegadex.silverpine.moddingtools";
     public const string PluginName = "Modding Tools Menu";
-    public const string PluginVersion = "1.15.0";
+    public const string PluginVersion = "1.15.1";
 
     internal static ManualLogSource Log = null!;
     internal static ConfigEntry<KeyCode> InventoryModsShortcut = null!;
@@ -144,6 +144,7 @@ public static class ModdingToolsMenu
 
     private static readonly Dictionary<string, Entry> Entries =
         new(StringComparer.OrdinalIgnoreCase);
+    private static Entry[]? sorted;
 
     /// <summary>
     /// Adds or replaces a tool entry. IDs should be stable and globally unique.
@@ -171,6 +172,7 @@ public static class ModdingToolsMenu
             Order = order,
             Open = (mainMenu, session) => open(mainMenu, session.Close)
         };
+        sorted = null;
     }
 
     public static void RegisterSession(
@@ -195,11 +197,16 @@ public static class ModdingToolsMenu
             Order = order,
             Open = open
         };
+        sorted = null;
     }
 
     /// <summary>Removes a previously registered entry.</summary>
-    public static bool Unregister(string id) =>
-        !string.IsNullOrWhiteSpace(id) && Entries.Remove(id.Trim());
+    public static bool Unregister(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id) || !Entries.Remove(id.Trim())) return false;
+        sorted = null;
+        return true;
+    }
 
     internal static ModRegistration RegisterOwned(string owner, string id, string label,
         Action<MainMenuUI, ModToolSession> open, int order, string group)
@@ -213,12 +220,12 @@ public static class ModdingToolsMenu
         return new ModRegistration(() =>
         {
             if (Entries.TryGetValue(id, out var current) && ReferenceEquals(current, entry))
-                Entries.Remove(id);
+                Unregister(id);
         });
     }
 
     internal static IReadOnlyList<Entry> Snapshot() =>
-        Entries.Values
+        sorted ??= Entries.Values
             .OrderBy(entry => entry.Order)
             .ThenBy(entry => entry.Label, StringComparer.OrdinalIgnoreCase)
             .ToArray();
@@ -243,10 +250,16 @@ public static class InventoryModTools
     private static readonly Dictionary<string, Entry> Entries =
         new(StringComparer.OrdinalIgnoreCase);
     private static InventoryModsTabController? controller;
+    private static Entry[]? sorted;
     private static int emergencyRecoveryFrame = -1;
     internal static bool IsEmergencyRecoveryFrame => emergencyRecoveryFrame == Time.frameCount;
     internal static void SuppressCloseForRecovery() => emergencyRecoveryFrame = Time.frameCount;
-    internal static int Revision { get; private set; }
+    private static int revision;
+    internal static int Revision
+    {
+        get => revision;
+        private set { revision = value; sorted = null; }
+    }
     public static string? ActiveToolId => controller?.ActiveToolId;
     internal static bool IsSearchFocused => controller != null && controller.IsSearchFocused;
 
@@ -364,7 +377,7 @@ public static class InventoryModTools
         controller != null && controller.IsCollectingWorldInput;
 
     internal static IReadOnlyList<Entry> Snapshot() =>
-        Entries.Values
+        sorted ??= Entries.Values
             .OrderBy(entry => entry.Order)
             .ThenBy(entry => entry.Label, StringComparer.OrdinalIgnoreCase)
             .ToArray();
@@ -427,8 +440,13 @@ internal sealed class MenuController : MonoBehaviour
     private Button root = null!;
     private Vector2 scrollPosition;
     private string searchText = "";
+    private string? lastQuery;
+    private IReadOnlyList<ModdingToolsMenu.Entry>? lastSnapshot;
+    private readonly List<ModdingToolsMenu.Entry> matches = new();
+    private string resultCount = "";
     private bool menuOpen;
     private bool toolOpen;
+    private int lastToolClosedFrame = -1;
     private ModToolSession? activeSession;
 
     internal void Build(
@@ -483,9 +501,11 @@ internal sealed class MenuController : MonoBehaviour
     {
         if (menuOpen)
             return;
-        foreach (KeyValuePair<GameObject, bool> state in originalStates)
-            if (state.Key != null)
-                state.Key.SetActive(false);
+        // Native buttons may have changed since Start (e.g. after loading saves).
+        foreach (GameObject button in originalStates.Keys.ToArray())
+            if (button != null) originalStates[button] = button.activeSelf;
+        foreach (GameObject button in originalStates.Keys)
+            if (button != null) button.SetActive(false);
         root.gameObject.SetActive(false);
         scrollPosition = Vector2.zero;
         searchText = "";
@@ -505,19 +525,19 @@ internal sealed class MenuController : MonoBehaviour
 
     private void OpenTool(ModdingToolsMenu.Entry entry)
     {
-        if (toolOpen)
+        if (toolOpen || !ReferenceEquals(lastSnapshot, ModdingToolsMenu.Snapshot()))
             return;
         toolOpen = true;
-        activeSession = new ModToolSession(entry.Id, EndToolSession);
+        var session = activeSession = new ModToolSession(entry.Id, EndToolSession);
         try
         {
-            entry.Open(mainMenu, activeSession);
+            entry.Open(mainMenu, session);
         }
         catch (Exception exception)
         {
             Plugin.Log.LogError(
                 $"Modding tool '{entry.Id}' failed to open: {exception}");
-            activeSession?.Close();
+            session.Close();
         }
     }
 
@@ -527,6 +547,7 @@ internal sealed class MenuController : MonoBehaviour
             return;
         activeSession = null;
         toolOpen = false;
+        lastToolClosedFrame = Time.frameCount;
     }
 
     private void Update()
@@ -538,7 +559,7 @@ internal sealed class MenuController : MonoBehaviour
             activeSession?.RequestClose(ModToolCloseReason.EmergencyEscape);
             return;
         }
-        if (menuOpen)
+        if (menuOpen && lastToolClosedFrame != Time.frameCount)
             CloseMenu();
     }
 
@@ -547,11 +568,11 @@ internal sealed class MenuController : MonoBehaviour
         if (!menuOpen || toolOpen)
             return;
 
+        using ModGuiScope scope = ModGui.BeginScaled(1920f, 1080f);
         GUI.enabled = true;
         GUI.color = Color.white;
         GUI.backgroundColor = Color.white;
         GUI.depth = -900;
-        using ModGuiScope scope = ModGui.BeginScaled(1920f, 1080f);
 
         Color old = GUI.color;
         GUI.color = new Color(0.025f, 0.035f, 0.05f, 0.98f);
@@ -565,22 +586,25 @@ internal sealed class MenuController : MonoBehaviour
             GUI.skin.box);
         GUILayout.BeginHorizontal(GUI.skin.box);
         GUILayout.Label("Modding Tools", GUILayout.Width(240f));
-        IReadOnlyList<ModdingToolsMenu.Entry> allEntries =
-            ModdingToolsMenu.Snapshot();
-        List<ModdingToolsMenu.Entry> entries = allEntries
-            .Where(entry =>
-                string.IsNullOrWhiteSpace(searchText) ||
-                entry.Label.IndexOf(
-                    searchText,
-                    StringComparison.OrdinalIgnoreCase) >= 0 ||
-                entry.Id.IndexOf(
-                    searchText,
-                    StringComparison.OrdinalIgnoreCase) >= 0)
-            .ToList();
-        GUILayout.Label(
-            string.IsNullOrWhiteSpace(searchText)
-                ? $"{allEntries.Count} registered tool(s)"
-                : $"{entries.Count} of {allEntries.Count} tool(s)");
+        // Keep the same controls for a full IMGUI layout/input/repaint cycle.
+        if (Event.current.type == EventType.Layout || lastSnapshot == null)
+        {
+            var all = ModdingToolsMenu.Snapshot();
+            if (!ReferenceEquals(lastSnapshot, all) || lastQuery != searchText)
+            {
+                if (lastQuery != searchText) scrollPosition = Vector2.zero;
+                lastSnapshot = all;
+                lastQuery = searchText;
+                bool showAll = string.IsNullOrWhiteSpace(searchText);
+                matches.Clear();
+                foreach (var entry in all)
+                    if (showAll || entry.Label.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        entry.Id.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0)
+                        matches.Add(entry);
+                resultCount = showAll ? $"{all.Count} registered tool(s)" : $"{matches.Count} of {all.Count} tool(s)";
+            }
+        }
+        GUILayout.Label(resultCount);
         if (GUILayout.Button("Back", GUILayout.Width(120f)))
             CloseMenu();
         GUILayout.EndHorizontal();
@@ -595,9 +619,9 @@ internal sealed class MenuController : MonoBehaviour
         GUILayout.EndHorizontal();
 
         scrollPosition = GUILayout.BeginScrollView(scrollPosition);
-        if (entries.Count == 0)
+        if (matches.Count == 0)
             GUILayout.Label("No registered tools match the search.", GUI.skin.box);
-        foreach (ModdingToolsMenu.Entry entry in entries)
+        foreach (ModdingToolsMenu.Entry entry in matches)
         {
             if (GUILayout.Button(
                     entry.Label,
@@ -710,7 +734,10 @@ internal static class InventoryModsTabPatch
 internal sealed class InventoryModsTabController :
     MonoBehaviour, IPauseMenuRootEnabledCallbackReceiver
 {
-    private readonly List<Button> toolButtons = new();
+    private readonly List<(Button Button, InventoryModTools.Entry Entry, string SearchText)> toolButtons = new();
+    private Button emptyButton = null!;
+    private RectTransform rootRect = null!;
+    private Canvas? rootCanvas;
     private readonly Dictionary<Button, bool> lockedButtonStates = new();
     private PauseMenuManager pauseMenu = null!;
     private InventoryUI inventory = null!;
@@ -753,6 +780,8 @@ internal sealed class InventoryModsTabController :
         inventory = inventoryUI;
         tabButton = modsTabButton;
         root = tabRoot;
+        rootRect = (RectTransform)root.transform;
+        rootCanvas = root.GetComponentInParent<Canvas>();
         gridContent = CreateScrollingGrid(root);
         gridViewport = (RectTransform)gridContent.parent;
         gridLayout = gridContent.GetComponent<GridLayoutGroup>();
@@ -764,32 +793,19 @@ internal sealed class InventoryModsTabController :
 
     private void RebuildButtons(IReadOnlyList<InventoryModTools.Entry> entries)
     {
-        foreach (Button button in toolButtons)
-            if (button != null) { button.gameObject.SetActive(false); Destroy(button.gameObject); }
+        foreach (var row in toolButtons)
+            if (row.Button != null) { row.Button.gameObject.SetActive(false); Destroy(row.Button.gameObject); }
         toolButtons.Clear();
         builtRevision = InventoryModTools.Revision;
-        entries = entries.Where(e => string.IsNullOrWhiteSpace(search) ||
-            (e.Label + " " + e.Id + " " + e.GroupLabel).IndexOf(search.Trim(), StringComparison.OrdinalIgnoreCase) >= 0)
-            .OrderBy(e => groupByMod ? GroupName(e) : "", StringComparer.OrdinalIgnoreCase)
-            .ThenBy(e => e.Order).ThenBy(e => e.Label, StringComparer.OrdinalIgnoreCase).ToArray();
-        SetGridHeight(Math.Max(entries.Count, 1));
-        gridScroll.StopMovement();
-        gridContent.anchoredPosition = Vector2.zero;
-
-        Button template = Traverse.Create(inventory)
-            .Field("useButton").GetValue<Button>();
-        if (entries.Count == 0)
+        Button template = ModUi.GetInventoryButtonTemplate(inventory);
+        if (emptyButton == null)
         {
-            Button empty = UnityEngine.Object.Instantiate(
-                template, gridContent, worldPositionStays: false);
-            empty.name = "InventoryModToolsEmpty";
-            empty.onClick = new Button.ButtonClickedEvent();
-            InventoryModsTabPatch.SetLabel(empty, "No matching mods");
-            empty.gameObject.SetActive(true);
-            empty.transform.localScale = Vector3.one;
-            empty.interactable = false;
-            toolButtons.Add(empty);
-            return;
+            emptyButton = UnityEngine.Object.Instantiate(template, gridContent, false);
+            emptyButton.name = "InventoryModToolsEmpty";
+            emptyButton.onClick = new Button.ButtonClickedEvent();
+            ModUi.NormalizeButton(emptyButton);
+            InventoryModsTabPatch.SetLabel(emptyButton, "No matching mods");
+            emptyButton.interactable = false;
         }
 
         foreach (InventoryModTools.Entry entry in entries)
@@ -799,7 +815,6 @@ internal sealed class InventoryModsTabController :
                 template, gridContent, worldPositionStays: false);
             button.name = "InventoryModTool_" + Sanitize(entry.Id);
             button.onClick = new Button.ButtonClickedEvent();
-            InventoryModsTabPatch.SetLabel(button, groupByMod ? GroupName(entry) + " / " + entry.Label : entry.Label);
             ModUi.NormalizeButton(button);
             var text = button.GetComponentInChildren<TextMeshProUGUI>(true);
             if (text != null)
@@ -809,12 +824,43 @@ internal sealed class InventoryModsTabController :
                 text.enableAutoSizing = true;
                 text.overflowMode = TextOverflowModes.Ellipsis;
             }
-            button.gameObject.SetActive(true);
-            button.transform.localScale = Vector3.one;
-            button.interactable = true;
-            button.onClick.AddListener(() => Open(captured));
-            toolButtons.Add(button);
+            button.onClick.AddListener(() =>
+            {
+                if (builtRevision == InventoryModTools.Revision) Open(captured);
+            });
+            toolButtons.Add((button, entry, entry.Label + " " + entry.Id + " " + entry.GroupLabel));
         }
+        ArrangeButtons();
+    }
+
+    private void ArrangeButtons()
+    {
+        // The snapshot is already in order. A stable group sort keeps that order within a mod.
+        int index = 0;
+        var rows = toolButtons.Select(row => (row.Button, row.Entry, Group: groupByMod ? GroupName(row.Entry) : ""));
+        if (groupByMod) rows = rows.OrderBy(row => row.Group, StringComparer.OrdinalIgnoreCase);
+        foreach (var row in rows)
+        {
+            row.Button.transform.SetSiblingIndex(index++);
+            InventoryModsTabPatch.SetLabel(row.Button, groupByMod ? row.Group + " / " + row.Entry.Label : row.Entry.Label);
+        }
+        FilterButtons();
+    }
+
+    private void FilterButtons()
+    {
+        string query = search.Trim();
+        int visible = 0;
+        foreach (var row in toolButtons)
+        {
+            bool match = query.Length == 0 || row.SearchText.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+            if (row.Button.gameObject.activeSelf != match) row.Button.gameObject.SetActive(match);
+            if (match) visible++;
+        }
+        emptyButton.gameObject.SetActive(visible == 0);
+        SetGridHeight(Math.Max(visible, 1));
+        gridScroll.StopMovement();
+        gridContent.anchoredPosition = Vector2.zero;
     }
 
     public void OnRootEnabled()
@@ -852,12 +898,12 @@ internal sealed class InventoryModsTabController :
         var placeholder = UnityEngine.Object.Instantiate(text, rect, false);
         placeholder.text = "Search mods…"; placeholder.color = Color.gray;
         searchField.textViewport = rect; searchField.textComponent = text; searchField.placeholder = placeholder;
-        searchField.onValueChanged.AddListener(value => { search = value; RebuildButtons(InventoryModTools.Snapshot()); });
+        searchField.onValueChanged.AddListener(value => { search = value; FilterButtons(); });
         groupButton = ModUi.CloneButton(template, toolbar, "Group by mod", () =>
         {
             groupByMod = !groupByMod;
             InventoryModsTabPatch.SetLabel(groupButton, groupByMod ? "Ungroup" : "Group by mod");
-            RebuildButtons(InventoryModTools.Snapshot());
+            ArrangeButtons();
         }, 42f);
         RectTransform buttonRect = groupButton.GetComponent<RectTransform>();
         buttonRect.anchorMin = new Vector2(1, 0); buttonRect.anchorMax = Vector2.one;
@@ -886,18 +932,18 @@ internal sealed class InventoryModsTabController :
         if (toolOpen)
             return;
         SetToolSessionActive(true);
-        activeSession = new ModToolSession(entry.Id, EndToolSession);
+        var session = activeSession = new ModToolSession(entry.Id, EndToolSession);
         try
         {
-            entry.Open(inventory, activeSession);
-            if (toolOpen)
+            entry.Open(inventory, session);
+            if (ReferenceEquals(activeSession, session))
                 LockCapturedBackgroundControls();
         }
         catch (Exception exception)
         {
             Plugin.Log.LogError(
                 $"Inventory mod tool '{entry.Id}' failed to open: {exception}");
-            activeSession?.Close();
+            session.Close();
         }
     }
 
@@ -937,13 +983,17 @@ internal sealed class InventoryModsTabController :
         if (!collectingWorldInput)
             return;
 
-        collectingWorldInput = false;
         if (!toolOpen || activeSession == null || activeSession.IsClosed)
             return;
 
-        if (pauseMenu != null && !pauseMenu.open)
-            pauseMenu.Toggle();
+        // Toggle first activates Inventory and sends OnRootDisabled to the
+        // other tabs. Keep collection mode until the Mods tab is selected.
+        bool restored = OpenModsTab();
+        collectingWorldInput = false;
+        if (!restored) { activeSession?.Close(); return; }
+        if (!toolOpen) return;
         AcquirePlayerInputBlock();
+        LockCapturedBackgroundControls();
     }
 
     private void OnDestroy()
@@ -1033,8 +1083,8 @@ internal sealed class InventoryModsTabController :
         {
             if (builtRevision != InventoryModTools.Revision) RebuildButtons(InventoryModTools.Snapshot());
             var size = new Vector2(Screen.width, Screen.height);
-            var rootSize = root.GetComponent<RectTransform>().rect.size;
-            float scale = root.GetComponentInParent<Canvas>()?.scaleFactor ?? 1f;
+            var rootSize = rootRect.rect.size;
+            float scale = rootCanvas != null ? rootCanvas.scaleFactor : 1f;
             if (size != lastScreenSize || rootSize != lastRootSize || !Mathf.Approximately(scale, lastCanvasScale))
                 FinalizeGridLayout();
         }
@@ -1044,7 +1094,7 @@ internal sealed class InventoryModsTabController :
             InventoryModTools.SuppressCloseForRecovery();
             bool restoreMenu = collectingWorldInput;
             activeSession?.RequestClose(ModToolCloseReason.EmergencyEscape);
-            if (restoreMenu) OpenModsTab();
+            if (restoreMenu && !toolOpen) OpenModsTab();
             return;
         }
         if (collectingWorldInput) return;
@@ -1067,10 +1117,10 @@ internal sealed class InventoryModsTabController :
     {
         Player player = Player.Instance;
         PauseMenuManager manager = PauseMenuManager.Instance;
-        if (player == null ||
+        if (player == null || player.dead || ConstructionMenuWindow.IsOpen ||
             manager == null ||
             InventoryUI.Instance == null ||
-            manager.exclusiveMode || IsSearchFocused ||
+            manager.exclusiveMode || IsSearchFocused || ConstructionShortcutPatch.IsTextInputFocused() ||
             (ActionQueue.Instance != null &&
              ActionQueue.Instance.turnBeingProcessed) ||
             (DialogBox.Instance != null &&
@@ -1197,14 +1247,14 @@ internal sealed class InventoryModsTabController :
         gridLayout.cellSize = new Vector2(cellWidth, 58f);
         LayoutRebuilder.ForceRebuildLayoutImmediate(gridContent);
         lastScreenSize = new Vector2(Screen.width, Screen.height);
-        lastRootSize = root.GetComponent<RectTransform>().rect.size;
-        lastCanvasScale = root.GetComponentInParent<Canvas>()?.scaleFactor ?? 1f;
+        lastRootSize = rootRect.rect.size;
+        lastCanvasScale = rootCanvas != null ? rootCanvas.scaleFactor : 1f;
     }
 
     private void FitViewportToScreen()
     {
-        RectTransform rootRect = root.GetComponent<RectTransform>();
         Canvas canvas = root.GetComponentInParent<Canvas>();
+        rootCanvas = canvas;
         Camera? camera =
             canvas != null && canvas.renderMode != RenderMode.ScreenSpaceOverlay
                 ? canvas.worldCamera
@@ -1264,9 +1314,7 @@ internal sealed class InventoryModsTabController :
     private IEnumerator FinalizeGridLayoutNextFrame()
     {
         yield return null;
-        FinalizeGridLayout();
-        RectTransform? viewport =
-            gridContent.parent as RectTransform;
+        if (root != null && root.activeInHierarchy) FinalizeGridLayout();
     }
 
     private static string Sanitize(string id) =>

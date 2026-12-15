@@ -18,7 +18,7 @@ public static class SharedArtApi
 
     public static string GetViewPath(string id, int view = 0)
     {
-        SharedArtLibrary.Entry entry = Find(id);
+        SharedArtLibrary.Entry entry = SharedArtLibrary.Find(id);
         if (view < 0 || view >= entry.views.Length) throw new ArgumentOutOfRangeException(nameof(view));
         return SharedArtLibrary.Resolve(entry.views[view]);
     }
@@ -49,9 +49,6 @@ public static class SharedArtApi
     public static SharedArtInfo Publish(string originalName, string sourceFileName, byte[] png) =>
         new(SharedArtLibrary.Publish(originalName, sourceFileName, new[] { png }));
 
-    private static SharedArtLibrary.Entry Find(string id) => SharedArtLibrary.ReadEntries()
-        .FirstOrDefault(e => string.Equals(e.id, id, StringComparison.Ordinal)) ??
-        throw new FileNotFoundException("Shared art entry is unavailable: " + id);
 }
 
 public sealed class SharedArtInfo

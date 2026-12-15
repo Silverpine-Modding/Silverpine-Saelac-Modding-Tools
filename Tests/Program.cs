@@ -63,6 +63,17 @@ internal static class Checks
         brokenGuard.EscapeHandler = () => throw new InvalidOperationException("broken tool");
         brokenGuard.RequestClose(ModToolCloseReason.EmergencyEscape);
         Check(brokenGuard.IsClosed, "failing Escape handlers retain emergency cleanup");
+        int nestedReleases = 0;
+        var nested = Session(() => nestedReleases++);
+        nested.EscapeHandler = () =>
+        {
+            nested.RequestClose(ModToolCloseReason.EmergencyEscape);
+            nested.Close();
+            return false;
+        };
+        nested.RequestClose(ModToolCloseReason.EmergencyEscape);
+        Check(nestedReleases == 1 && nested.CloseReason == ModToolCloseReason.Normal,
+            "recursive Escape and synchronous close cannot release a later session or overwrite the close reason");
 
         Call(typeof(ModSaveData), "BeforeLoad", Path.Combine(Path.GetTempPath(), "nonexistent-modtools-test-save"));
         string payload = (string)Call(typeof(ModSaveData), "Migrate", 1, 3, "a", new Func<int, string, string>((version, text) => text + version))!;
@@ -72,6 +83,9 @@ internal static class Checks
         catch (TargetInvocationException e) when (e.InnerException is InvalidDataException) { refused = true; }
         Check(refused, "newer payload versions are rejected without downgrade");
         CheckMusicCueReplacement();
+        CheckContextCleanup();
+        CheckAudioAndPrompts();
+        CheckCategories();
         CheckSharedAudioLoads();
         CheckOwnedMenus();
         using (var canceled = new CancellationTokenSource())
@@ -83,10 +97,126 @@ internal static class Checks
 
         string dir = Path.Combine(Path.GetTempPath(), "moddingtools-checks-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
-        try { SaveRoundTrip(dir); }
+        try { SaveRoundTrip(dir); CheckSaveTransitions(dir); }
         finally { Directory.Delete(dir, true); }
         Check(FrameworkDiagnostics.RecentErrors.Count >= 2, "consumer failures appear in bounded diagnostics");
         Console.WriteLine($"{passed} checks passed. Native Unity UI/audio execution still requires an in-game check.");
+    }
+
+    private static void CheckAudioAndPrompts()
+    {
+        Check((float)Call(typeof(ModAudio), "ClampFade", float.PositiveInfinity)! == 0f &&
+            (float)Call(typeof(ModAudio), "ClampFade", float.NaN)! == 0f &&
+            (float)Call(typeof(ModAudio), "ClampVolume", float.NaN)! == 0f,
+            "nonfinite mod inputs cannot stall a music fade or feed NaN into an audio source");
+        var wildcard = (Func<string, string, bool>)typeof(ModAudio).GetMethod("WildcardMatch",
+            BindingFlags.NonPublic | BindingFlags.Static)!.CreateDelegate(typeof(Func<string, string, bool>));
+        Check(wildcard("Aldric's Shop - Front", "ALDRIC'S SHOP*") && wildcard("abc", "**a?c*") &&
+            wildcard("A[.]B", "a[.]?") && wildcard("", "**") && !wildcard("abc", "a?") &&
+            !wildcard("abc", "*a*b*d") && !wildcard("", "?"), "map cue matching preserves case, literal punctuation and wildcard semantics");
+        // Warm the complete measured loop, including delegate dispatch and the
+        // allocation counter, before sampling. Tiered JIT can kick in mid-loop.
+        (int Hits, long Bytes) Measure()
+        {
+            long bytes = GC.GetAllocatedBytesForCurrentThread();
+            int hits = 0;
+            for (int i = 0; i < 10000; i++) if (wildcard("Aldric's Shop - Front", "A*Shop*")) hits++;
+            return (hits, GC.GetAllocatedBytesForCurrentThread() - bytes);
+        }
+        Measure();
+        var sample = Measure();
+        Check(sample.Hits == 10000 && sample.Bytes == 0, $"10,000 warmed map music matches allocated {sample.Bytes} bytes");
+
+        var npc = (NeuralNPC)RuntimeHelpers.GetUninitializedObject(typeof(NeuralNPC));
+        var original = new List<NeuralNPC.DialogElement> { new() { contents = "original", usedNPCActions = new() { "safe" } } };
+        List<NeuralNPC.DialogElement> Transform() => (List<NeuralNPC.DialogElement>)Call(
+            typeof(DialoguePromptTransforms), "ApplyHistory", npc, original)!;
+        int activations = 0;
+        using var text = DialoguePromptTransforms.Register("test", new()
+        {
+            Id = "test.text", IsActive = _ => { activations++; return true; }, TransformText = (_, _, s) => s
+        });
+        Check(ReferenceEquals(original, Transform()) && activations == 0, "text-only providers skip history copies and activation callbacks");
+        using var edit = DialoguePromptTransforms.Register("test", new()
+        {
+            Id = "test.edit", Order = 1, TransformHistory = (_, history) => { history[0].contents = "good"; return history; }
+        });
+        using var broken = DialoguePromptTransforms.Register("test", new()
+        {
+            Id = "test.broken", Order = 2, TransformHistory = (_, history) =>
+            {
+                history[0].contents = "broken"; history[0].usedNPCActions.Clear();
+                throw new InvalidOperationException("expected transform failure");
+            }
+        });
+        var result = Transform();
+        Check(result.Single().contents == "good" && result[0].usedNPCActions.Single() == "safe" &&
+            original[0].contents == "original" && original[0].usedNPCActions.Count == 1,
+            "failed in-place history edits affect neither earlier transforms nor the original dialogue");
+    }
+
+    private static void CheckCategories()
+    {
+        var definitions = Enumerable.Range(0, 1000).Select(i => new ConstructionCategoryDefinition
+            { Id = "test.category." + i, Label = "View " + i }).ToArray();
+        var handles = ConstructionMenu.RegisterCategories("test", definitions);
+        Check(handles.Count == 1000 && handles.All(h => h.IsRegistered), "large category registration succeeds");
+        bool rejected = false;
+        try { ConstructionMenu.RegisterCategories("test", new[] {
+            new ConstructionCategoryDefinition { Id = "test.new", Label = "New" },
+            new ConstructionCategoryDefinition { Id = "VIEW 999", Label = "Conflict" } }); }
+        catch (InvalidOperationException) { rejected = true; }
+        Check(rejected && !ConstructionMenu.IsCategoryRegistered("test.new"), "cross-ID/label conflicts fail atomically");
+        var swapped = ConstructionMenu.RegisterCategories("test", new[] {
+            new ConstructionCategoryDefinition { Id = handles[0].Id, Label = handles[1].Label },
+            new ConstructionCategoryDefinition { Id = handles[1].Id, Label = handles[0].Label } });
+        Check(swapped.All(h => h.IsRegistered) && !handles[0].Unregister(), "batch label swaps and stale category handles remain safe");
+        Check(ConstructionMenu.UnregisterCategories("test") == 1000, "all test categories unregister");
+    }
+
+    private static void CheckSaveTransitions(string dir)
+    {
+        ModSaveData.ResetForNewGame();
+        string path = Path.Combine(dir, "reused.sav");
+        File.WriteAllText(path, "first world");
+        using (ModSaveData.Register("test", new() { Id = "test.slot", Capture = () => "first", Restore = _ => { }, Reset = () => { } }))
+            Call(typeof(ModSaveData), "AfterSave", path);
+        int resets = 0;
+        using (ModSaveData.Register("test", new() { Id = "test.new", Capture = () => "other", Restore = _ => { }, Reset = () => resets++ }))
+            Check(resets == 0, "a first save is not a world load for newly registered providers");
+        ModSaveData.ResetForNewGame();
+        File.WriteAllText(path, "second world");
+        Call(typeof(ModSaveData), "AfterSave", path);
+        Call(typeof(ModSaveData), "BeforeLoad", path); Call(typeof(ModSaveData), "AfterLoad");
+        Check(ModSaveData.Warnings.Count == 0 && File.Exists(ModSaveData.CompanionPath(path) + ".bak"),
+            "empty reused slots no longer inherit an unrelated companion, and retain its backup");
+        var registration = ModSaveData.Register("test", new() { Id = "test.slot", Capture = () => "second", Restore = _ => { }, Reset = () => { } });
+        Call(typeof(ModSaveData), "AfterSave", path);
+        registration.Dispose();
+        int restored = 0;
+        Call(typeof(ModSaveData), "BeforeLoad", path);
+        using var late = ModSaveData.Register("test", new() { Id = "test.slot", Capture = () => "second",
+            Restore = v => { if (v == "second") restored++; }, Reset = () => { } });
+        Check(restored == 0, "registration during native load waits for the world to finish loading");
+        Call(typeof(ModSaveData), "AfterLoad");
+        Check(restored == 1, "mid-load registration restores exactly once");
+        using var failed = ModSaveData.Register("test", new() { Id = "test.slot", Capture = () => "bad",
+            Restore = _ => throw new InvalidDataException("expected failure"), Reset = () => { } });
+        using var repaired = ModSaveData.Register("test", new() { Id = "test.slot", Capture = () => "second",
+            Restore = v => { if (v == "second") restored++; }, Reset = () => { } });
+        Check(restored == 2, "replacement provider retries the preserved payload without a world reload");
+        Call(typeof(ModSaveData), "ReportMissingPrefab", "test.absent");
+        string other = Path.Combine(dir, "other.sav");
+        File.WriteAllText(other, "other");
+        foreach (string slot in new[] { path, other, path }) Call(typeof(ModSaveData), "BeforeSave", slot);
+        Check(Directory.GetFiles(dir, "reused.sav.moddingtools-recovery-*").Length == 2, "alternating slots keep only one recovery pair per protected slot");
+        Call(typeof(ModSaveData), "BeforeLoad", path);
+        Call(typeof(ModSaveData), "FailedLoad");
+        int failedRestores = 0;
+        using var afterFailure = ModSaveData.Register("test", new() { Id = "test.slot", Capture = () => "bad",
+            Restore = _ => failedRestores++, Reset = () => { } });
+        Check(failedRestores == 0, "a failed native load cannot restore uncommitted mod data to later providers");
+        ModSaveData.ResetForNewGame();
     }
 
     private static void CheckTileVisuals(string game)
@@ -229,6 +359,12 @@ internal static class Checks
             "restricted interactions block the build shortcut even with an open menu");
         Check(!CanToggle(false, false, false, true, false), "unrelated player-input locks block opening construction");
         Check(CanToggle(false, false, false, true, true), "ordinary inventory input lock permits the build shortcut");
+        bool Block(bool session = false, bool picker = false, bool construction = false, bool search = false) =>
+            (bool)Call(shortcut, "BlocksGameplay", session, picker, construction, search)!;
+        Check(Block(session: true) && Block(construction: true) && Block(search: true),
+            "typing in framework menus cannot trigger native forced movement or stun turns");
+        Check(!Block() && !Block(session: true, picker: true),
+            "gameplay and explicit world pickers retain native input");
     }
 
     private static void CheckConstructionMouseHandling()
@@ -254,6 +390,11 @@ internal static class Checks
         using var module = ModuleDefinition.ReadModule(typeof(ConstructionMenu).Assembly.Location);
         var controller = module.Types.Single(t => t.FullName == "Silverpine.ModdingTools.InventoryModsTabController");
         var lockBody = controller.Methods.Single(m => m.Name == "LockCapturedBackgroundControls").Body.Instructions;
+        var filterCalls = controller.Methods.Single(m => m.Name == "FilterButtons").Body.Instructions
+            .Select(i => i.Operand).OfType<MethodReference>().ToList();
+        Check(filterCalls.Any(m => m.Name == "SetActive") &&
+              !filterCalls.Any(m => m.Name is "Instantiate" or "Destroy" or "RebuildButtons"),
+            "inventory search filters existing buttons without recloning the grid");
         var lockCalls = lockBody.Select(i => i.Operand).OfType<MethodReference>().ToList();
         int stop = lockCalls.FindIndex(m => m.DeclaringType.FullName == "UnityEngine.UI.ScrollRect" && m.Name == "StopMovement");
         int disable = lockCalls.FindIndex(m => m.DeclaringType.FullName == "UnityEngine.Behaviour" && m.Name == "set_enabled");
@@ -388,8 +529,46 @@ internal static class Checks
             var old = (MusicCueRegistration)Activator.CreateInstance(typeof(MusicCueRegistration),
                 BindingFlags.Instance | BindingFlags.NonPublic, null, new object[] { "tests.owner", "tests.cue", 1L }, null)!;
             Check(!old.IsRegistered && !old.Unregister() && cues.Contains("tests.cue"), "old music-cue handle cannot unregister its replacement");
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            var options = candidateType.GetField("Options", fields)!;
+            options.SetValue(candidate, new MusicPlaybackOptions { Priority = 10 });
+            var second = Activator.CreateInstance(candidateType, true)!;
+            candidateType.GetField("Sequence", fields)!.SetValue(second, 3L);
+            options.SetValue(second, new MusicPlaybackOptions { Priority = 9 });
+            Check(!(bool)Call(runtimeType, "Wins", second, candidate)!, "newer music does not preempt a higher priority track");
+            options.SetValue(second, new MusicPlaybackOptions { Priority = 10 });
+            Check((bool)Call(runtimeType, "Wins", second, candidate)!, "newest equal-priority track wins without sorting");
+            var directField = runtimeType.GetField("directMusic", fields)!;
+            var direct = (System.Collections.IDictionary)Activator.CreateInstance(directField.FieldType)!;
+            directField.SetValue(runtime, direct);
+            candidateType.GetField("DirectToken", fields)!.SetValue(second, 42L);
+            direct.Add(42L, second);
+            runtimeType.GetMethod("CompleteMusic", fields)!.Invoke(runtime, new[] { second });
+            Check(!direct.Contains(42L) && (bool)candidateType.GetField("Completed", fields)!.GetValue(second)!,
+                "finished music is retired from the direct request registry");
         }
         finally { runtimeField.SetValue(null, null); }
+    }
+
+    private static void CheckContextCleanup()
+    {
+        const BindingFlags fields = BindingFlags.NonPublic | BindingFlags.Instance;
+        var context = new ModContext("tests.life");
+        var lifetime = (CancellationTokenSource)typeof(ModContext).GetField("lifetime", fields)!.GetValue(context)!;
+        using var callback = lifetime.Token.Register(() => throw new Exception("test cancel failure"));
+        bool cleaned = false;
+        context.Track((ModRegistration)Activator.CreateInstance(typeof(ModRegistration), fields, null,
+            new object[] { (Action)(() => cleaned = true) }, null)!);
+        for (int i = 0; i < 4096; ++i)
+            context.Track((AudioPlayback)RuntimeHelpers.GetUninitializedObject(typeof(AudioPlayback)));
+        var tracked = (List<IDisposable>)typeof(ModContext).GetField("registrations", fields)!.GetValue(context)!;
+        Check(tracked.Count <= 65, "a long-lived context drops completed one-shot handles");
+        context.Dispose();
+        Check(cleaned && tracked.Count == 0, "throwing cancellation callbacks cannot prevent registration cleanup");
+        bool rejected = false;
+        try { context.RegisterPrefabAlias("old", "current"); }
+        catch (ObjectDisposedException) { rejected = true; }
+        Check(rejected, "disposed context rejects aliases before modifying the prefab registry");
     }
 
     private static void CheckSharedAudioLoads()
@@ -449,6 +628,8 @@ internal static class Checks
         var ids = newAssembly.MainModule.Types.SelectMany(t => t.CustomAttributes)
             .Where(a => a.AttributeType.Name == "BepInPlugin").Select(a => a.ConstructorArguments[0].Value?.ToString()).ToArray();
         Check(guids.All(ids.Contains), "both current and legacy BepInEx identities remain");
+        Check(ids.Length == 2 && !newAssembly.MainModule.Types.Any(t => t.Namespace.StartsWith("Example.")),
+            "release staging and consumer examples cannot leak into the framework DLL");
     }
     private static void CompareConsumers(string game)
     {

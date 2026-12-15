@@ -16,6 +16,7 @@ public sealed class ModContext : IDisposable
 {
     private readonly List<IDisposable> registrations = new();
     private readonly CancellationTokenSource lifetime = new();
+    private int playbackRegistrations;
     private bool disposed;
     public ModContext(string ownerId, string? displayName = null)
     {
@@ -38,6 +39,15 @@ public sealed class ModContext : IDisposable
     {
         if (registration == null) throw new ArgumentNullException(nameof(registration));
         if (disposed) { registration.Dispose(); ThrowIfDisposed(); }
+        // A process-lifetime context can play thousands of one-shots. Periodically
+        // retire finished handles without consulting Unity's transient isPlaying.
+        if ((registration is AudioPlayback || registration is MusicPlayback) && ++playbackRegistrations == 64)
+        {
+            playbackRegistrations = 0;
+            registrations.RemoveAll(item =>
+                item is AudioPlayback sound && !(ModAudio.Runtime?.HasPlayback(sound.Token) ?? false) ||
+                item is MusicPlayback music && !music.IsActive);
+        }
         registrations.Add(registration);
         return registration;
     }
@@ -117,8 +127,11 @@ public sealed class ModContext : IDisposable
         Track(new ModRegistration(() => registration.Unregister()));
         return registration;
     }
-    public ModRegistration RegisterPrefabAlias(string oldName, string currentName) =>
-        Track(SerializablePrefabs.RegisterAlias(OwnerId, oldName, currentName));
+    public ModRegistration RegisterPrefabAlias(string oldName, string currentName)
+    {
+        ThrowIfDisposed();
+        return Track(SerializablePrefabs.RegisterAlias(OwnerId, oldName, currentName));
+    }
     public ModRegistration RegisterSaveData(ModSaveDataDefinition definition)
     {
         if (definition == null) throw new ArgumentNullException(nameof(definition));
@@ -129,7 +142,7 @@ public sealed class ModContext : IDisposable
     {
         if (disposed) return;
         disposed = true;
-        lifetime.Cancel();
+        FrameworkDiagnostics.Invoke(OwnerId, "cancel pending loads", lifetime.Cancel);
         for (int i = registrations.Count - 1; i >= 0; --i)
             FrameworkDiagnostics.Invoke(OwnerId, "registration cleanup", registrations[i].Dispose);
         registrations.Clear();

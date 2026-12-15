@@ -38,23 +38,39 @@ public static class SharedArtLibrary
 
     private static IEnumerable<Entry> ReadEntriesCore(Action<string>? warning)
     {
-        string folder = Path.Combine(Root, "entries");
+        string folder = Resolve("entries");
         if (!Directory.Exists(folder)) yield break;
         foreach (string path in Directory.GetFiles(folder, "*.json").OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
         {
             Entry? entry = null;
             try
             {
-                entry = JsonConvert.DeserializeObject<Entry>(File.ReadAllText(path));
-                if (entry == null || entry.version != 1 || !ValidId(entry.id) ||
-                    (entry.views.Length != 1 && entry.views.Length != 4) || entry.pixelsPerUnit != 32)
-                    throw new InvalidDataException("Unsupported art entry schema.");
-                foreach (string view in entry.views)
-                    if (!File.Exists(Resolve(view))) throw new FileNotFoundException("Missing cached art", view);
+                entry = ReadAvailableEntry(path);
             }
             catch (Exception error) { warning?.Invoke(Path.GetFileName(path) + ": " + error.Message); entry = null; }
             if (entry != null) yield return entry;
         }
+    }
+
+    internal static Entry Find(string id)
+    {
+        lock (Sync)
+        {
+            if (ValidId(id))
+            {
+                string path = Resolve("entries/" + id + ".json");
+                if (File.Exists(path)) return ReadAvailableEntry(path);
+            }
+            throw new FileNotFoundException("Shared art entry is unavailable: " + id);
+        }
+    }
+
+    private static Entry ReadAvailableEntry(string path)
+    {
+        Entry entry = ReadManifest(path);
+        foreach (string view in entry.views)
+            if (!File.Exists(Resolve(view))) throw new FileNotFoundException("Missing cached art", view);
+        return entry;
     }
 
     public static string Resolve(string relative)
@@ -76,23 +92,31 @@ public static class SharedArtLibrary
 
     private static Entry PublishCore(string originalName, string sourceName, IReadOnlyList<byte[]> pngs, string? modelHash)
     {
+        if (pngs == null) throw new ArgumentNullException(nameof(pngs));
         if (pngs.Count != 1 && pngs.Count != 4) throw new InvalidDataException("Publish Front or all four directional views.");
         var views = new string[pngs.Count];
         for (int i = 0; i < pngs.Count; i++)
         {
             byte[] bytes = pngs[i];
-            if (bytes.Length < 8 || bytes[0] != 137 || bytes[1] != 80 || bytes[2] != 78 || bytes[3] != 71)
+            if (bytes == null || bytes.Length < 8 || bytes[0] != 137 || bytes[1] != 80 || bytes[2] != 78 || bytes[3] != 71 ||
+                bytes[4] != 13 || bytes[5] != 10 || bytes[6] != 26 || bytes[7] != 10)
                 throw new InvalidDataException("Shared art must contain PNG images.");
             views[i] = "images/" + Hash(bytes) + ".png";
         }
         string id = Hash(Encoding.UTF8.GetBytes("art-v1|32|" + string.Join("|", views)));
         var entry = new Entry { id = id, originalName = originalName, sourceFileName = sourceName,
             modelSha256 = modelHash, views = views };
-        for (int i = 0; i < views.Length; i++) WriteImmutable(Resolve(views[i]), pngs[i]);
-        string manifest = Path.Combine(Root, "entries", id + ".json");
+        string manifest = CheckedPath("entries/" + id + ".json");
+        if (File.Exists(manifest))
+        {
+            entry = ReadManifest(manifest);
+            if (!entry.views.SequenceEqual(views)) throw new InvalidDataException("Shared art manifest does not match its image set.");
+        }
+        for (int i = 0; i < views.Length; i++)
+            if (Array.IndexOf(views, views[i]) == i) WriteImmutable(CheckedPath(views[i]), pngs[i]);
         // The first publisher's original name survives reuse by differently named items.
         if (!File.Exists(manifest)) WriteImmutable(manifest, Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(entry, Formatting.Indented)));
-        return JsonConvert.DeserializeObject<Entry>(File.ReadAllText(manifest))!;
+        return entry;
     }
 
     public static string[] CopyToPack(Entry entry, string packFolder)
@@ -102,14 +126,21 @@ public static class SharedArtLibrary
 
     private static string[] CopyToPackCore(Entry entry, string packFolder)
     {
-        if (entry.version != 1 || (entry.views.Length != 1 && entry.views.Length != 4))
+        if (entry == null || entry.version != 1 || entry.views == null || (entry.views.Length != 1 && entry.views.Length != 4))
             throw new InvalidDataException("Unsupported art entry.");
-        return entry.views.Select(view =>
+        // Entries are public and mutable. Revalidate every source before writing
+        // any pack files, even if the entry came from a previous catalog scan.
+        var sources = entry.views.Select(CheckedImage).ToArray();
+        foreach (string source in sources)
+            if (!File.Exists(source)) throw new FileNotFoundException("Missing cached art", source);
+        var paths = new string[sources.Length];
+        for (int i = 0; i < sources.Length; ++i)
         {
-            string source = Resolve(view);
-            string target = SharedArtFiles.ImportImage(source, Path.Combine(packFolder, "assets"));
-            return "assets/" + Path.GetFileName(target);
-        }).ToArray();
+            int first = Array.IndexOf(sources, sources[i]);
+            paths[i] = first < i ? paths[first] : "assets/" + Path.GetFileName(
+                SharedArtFiles.ImportImage(sources[i], Path.Combine(packFolder, "assets")));
+        }
+        return paths;
     }
 
     /// <summary>
@@ -122,34 +153,35 @@ public static class SharedArtLibrary
         if (!ValidId(id)) throw new ArgumentException("Expected a lowercase 64-character shared art ID.", nameof(id));
         lock (Sync)
         {
-            string manifest = DeletionPath("entries/" + id + ".json");
+            string manifest = CheckedPath("entries/" + id + ".json");
             if (!File.Exists(manifest)) return new SharedArtDeleteResult(false, 0, 0, null);
-            Entry target = ReadDeletionEntry(manifest);
+            RejectLinks(manifest, includeAncestors: true);
+            Entry target = ReadManifest(manifest);
             var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             // Do not use ReadEntries here: it skips damaged records, which could
             // make a still-referenced image look unused. Fail before any writes.
             foreach (string path in Directory.GetFiles(Path.GetDirectoryName(manifest)!, "*.json"))
             {
                 if (string.Equals(path, manifest, StringComparison.OrdinalIgnoreCase)) continue;
-                foreach (string view in ReadDeletionEntry(path).views) referenced.Add(view);
+                foreach (string view in ReadManifest(path).views) referenced.Add(view);
             }
 
             string[] views = target.views.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            string[] existing = views.Where(view => File.Exists(DeletionPath(view))).ToArray();
+            string[] existing = views.Where(view => File.Exists(CheckedPath(view))).ToArray();
             string[] unused = existing.Where(view => !referenced.Contains(view)).ToArray();
             string recoveryRelative = "trash/" + id + "-" + Guid.NewGuid().ToString("N");
-            string recovery = DeletionPath(recoveryRelative);
+            string recovery = CheckedPath(recoveryRelative);
             Directory.CreateDirectory(recovery);
             // A complete recovery copy must exist before removing anything.
             // Include shared images too, so later deletions cannot invalidate it.
             foreach (string view in existing)
-                CopyRecoveryFile(DeletionPath(view), recoveryRelative + "/" + view);
+                CopyRecoveryFile(CheckedPath(view), recoveryRelative + "/" + view);
             CopyRecoveryFile(manifest, recoveryRelative + "/entries/" + id + ".json");
             try
             {
                 File.Delete(manifest);
                 Interlocked.Increment(ref revision);
-                foreach (string view in unused) File.Delete(DeletionPath(view));
+                foreach (string view in unused) File.Delete(CheckedPath(view));
             }
             catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
             {
@@ -160,7 +192,7 @@ public static class SharedArtLibrary
         }
     }
 
-    private static Entry ReadDeletionEntry(string path)
+    private static Entry ReadManifest(string path)
     {
         RejectLinks(path);
         try
@@ -172,49 +204,53 @@ public static class SharedArtLibrary
                 !string.Equals(Path.GetFileName(path), entry.id + ".json", StringComparison.Ordinal) ||
                 entry.views == null || (entry.views.Length != 1 && entry.views.Length != 4) || entry.pixelsPerUnit != 32)
                 throw new InvalidDataException("Unsupported or mismatched entry schema.");
-            foreach (string view in entry.views)
-            {
-                if (view == null || !view.StartsWith("images/", StringComparison.Ordinal) ||
-                    !view.EndsWith(".png", StringComparison.Ordinal) || view.Length != 75 ||
-                    !ValidId(view.Substring(7, 64)))
-                    throw new InvalidDataException("Only content-addressed library PNG paths can be deleted.");
-                DeletionPath(view);
-            }
+            foreach (string view in entry.views) CheckedImage(view);
             return entry;
         }
         catch (Exception error) when (error is JsonException || error is InvalidDataException)
         {
-            throw new InvalidDataException("Cannot safely delete shared art while this entry is invalid: " +
+            throw new InvalidDataException("Invalid shared art entry: " +
                 Path.GetFileName(path) + ". Repair the entry first.", error);
         }
     }
 
-    private static string DeletionPath(string relative)
+    private static string CheckedImage(string view)
+    {
+        if (view == null || !view.StartsWith("images/", StringComparison.Ordinal) ||
+            !view.EndsWith(".png", StringComparison.Ordinal) || view.Length != 75 ||
+            !ValidId(view.Substring(7, 64)))
+            throw new InvalidDataException("Expected a content-addressed library PNG path.");
+        return CheckedPath(view);
+    }
+
+    private static string CheckedPath(string relative)
     {
         string path = Resolve(relative);
         RejectLinks(path);
         return path;
     }
 
-    private static void RejectLinks(string path)
+    private static void RejectLinks(string path, bool includeAncestors = false)
     {
         // Resolve() provides lexical containment; reject junctions/symlinks as
         // well so a library subdirectory cannot redirect deletion elsewhere.
+        string root = Path.GetFullPath(Root).TrimEnd(Path.DirectorySeparatorChar);
         for (string? current = Path.GetFullPath(path); current != null; current = Path.GetDirectoryName(current))
         {
             try
             {
                 if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
-                    throw new InvalidDataException("Shared art deletion does not follow symbolic links or junctions: " + current);
+                    throw new InvalidDataException("Shared art does not follow symbolic links or junctions: " + current);
             }
             catch (FileNotFoundException) { }
             catch (DirectoryNotFoundException) { }
+            if (!includeAncestors && string.Equals(current, root, StringComparison.OrdinalIgnoreCase)) break;
         }
     }
 
     private static void CopyRecoveryFile(string source, string relative)
     {
-        string destination = DeletionPath(relative);
+        string destination = CheckedPath(relative);
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         File.Copy(source, destination, overwrite: false);
     }

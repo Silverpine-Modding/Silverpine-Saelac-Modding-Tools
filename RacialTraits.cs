@@ -42,13 +42,13 @@ public sealed class NpcRacialTraitSource : MonoBehaviour
 public sealed class RacialTraitRegistration : IDisposable
 {
     internal RacialTraitRegistration(string owner, RacialTraitDefinition definition, Type type, Func<StatusEffect> create)
-    { OwnerId = owner; Definition = definition; EffectType = type; Create = create; }
+    { OwnerId = owner; Definition = definition; EffectType = type; Create = create; RacialId = RacialTraits.Prefix + definition.Id; }
     internal RacialTraitDefinition Definition { get; }
     internal Func<StatusEffect> Create { get; }
     public string OwnerId { get; }
     public string Id => Definition.Id;
     /// <summary>Stable value stored in a custom player definition's racials list. Never store its display name.</summary>
-    public string RacialId => RacialTraits.Prefix + Id;
+    public string RacialId { get; }
     public Type EffectType { get; }
     public string DisplayName { get; internal set; } = "";
     public string Description { get; internal set; } = "";
@@ -97,7 +97,7 @@ public static class RacialTraits
         registration.Description = sample.Description;
         if (string.IsNullOrWhiteSpace(registration.DisplayName) || registration.Description == null || sample.SpriteName == null)
             throw new ArgumentException("A racial effect must supply Name, Description and SpriteName (an empty sprite name is allowed).");
-        active[id] = registration;
+        active[registration.RacialId] = registration;
         knownIds[id] = registration;
         knownTypes[type] = registration;
         unchecked { Revision++; }
@@ -139,7 +139,7 @@ public static class RacialTraits
     /// <summary>Unique active registrations on an NPC from its character selection, attached sources and live effects.</summary>
     public static IEnumerable<RacialTraitRegistration> GetForNpc(NeuralNPC npc)
     {
-        if (!npc) yield break;
+        if (active.Count == 0 || !npc) yield break;
         HashSet<RacialTraitRegistration>? seen = null;
         foreach (var id in AssignedIds(npc))
             if (TryGet(id, out var trait) && (seen ??= new()).Add(trait)) yield return trait;
@@ -181,16 +181,16 @@ public static class RacialTraits
     }
 
     internal static bool IsCurrent(RacialTraitRegistration registration) =>
-        active.TryGetValue(registration.Id, out var current) && ReferenceEquals(current, registration);
+        active.TryGetValue(registration.RacialId, out var current) && ReferenceEquals(current, registration);
     internal static bool Unregister(RacialTraitRegistration registration)
     {
-        if (!IsCurrent(registration) || !active.Remove(registration.Id)) return false;
+        if (!IsCurrent(registration) || !active.Remove(registration.RacialId)) return false;
         unchecked { Revision++; }
         return true;
     }
     internal static bool IsCustomId(string? id) => id != null && id.StartsWith(Prefix, StringComparison.Ordinal);
     internal static bool TryGet(string racialId, out RacialTraitRegistration registration) =>
-        active.TryGetValue(IsCustomId(racialId) ? racialId.Substring(Prefix.Length) : "", out registration!);
+        active.TryGetValue(racialId ?? "", out registration!);
     internal static bool TryGet(Type type, out RacialTraitRegistration registration) => knownTypes.TryGetValue(type, out registration!);
 
     // Only StatusEffectUI.Draw uses these helpers. Never filter the gameplay list, persistence,

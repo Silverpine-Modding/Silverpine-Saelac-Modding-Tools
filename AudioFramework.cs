@@ -7,7 +7,6 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -79,19 +78,17 @@ public sealed class AudioPlaybackOptions
                             float.IsInfinity(MinDistance)
             ? 1f
             : Mathf.Max(0f, MinDistance);
-        float maxDistance = float.IsNaN(MaxDistance) ||
-                            float.IsInfinity(MaxDistance)
-            ? 500f
-            : Mathf.Max(minDistance + 0.01f, MaxDistance);
+        float maxDistance = Mathf.Max(minDistance + 0.01f,
+            float.IsNaN(MaxDistance) || float.IsInfinity(MaxDistance) ? 500f : MaxDistance);
         return new AudioPlaybackOptions
         {
             Bus = Bus,
-            Volume = Mathf.Clamp01(Volume),
-            Pitch = Mathf.Clamp(Pitch, -3f, 3f),
+            Volume = ModAudio.ClampVolume(Volume),
+            Pitch = float.IsNaN(Pitch) ? 1f : Mathf.Clamp(Pitch, -3f, 3f),
             VaryPitch = VaryPitch,
             Loop = Loop,
             RandomStart = RandomStart,
-            SpatialBlend = Mathf.Clamp01(SpatialBlend),
+            SpatialBlend = ModAudio.ClampVolume(SpatialBlend),
             Position = Position,
             MinDistance = minDistance,
             MaxDistance = maxDistance,
@@ -116,9 +113,9 @@ public sealed class MusicPlaybackOptions
     internal MusicPlaybackOptions Snapshot() => new()
     {
         Priority = Priority,
-        Volume = Mathf.Clamp01(Volume),
+        Volume = ModAudio.ClampVolume(Volume),
         Loop = Loop,
-        FadeSeconds = Mathf.Max(0f, FadeSeconds),
+        FadeSeconds = ModAudio.ClampFade(FadeSeconds),
         RandomStart = RandomStart,
         VolumeSliderId = VolumeSliderId?.Trim() ?? "",
         BypassSilverpineMixer = BypassSilverpineMixer
@@ -144,12 +141,12 @@ public sealed class MusicCueDefinition
 
     internal MusicCueDefinition Snapshot() => new()
     {
-        Id = Id.Trim(),
-        ClipId = ClipId.Trim(),
+        Id = Id?.Trim() ?? "",
+        ClipId = ClipId?.Trim() ?? "",
         Priority = Priority,
-        Volume = Mathf.Clamp01(Volume),
+        Volume = ModAudio.ClampVolume(Volume),
         Loop = Loop,
-        FadeSeconds = Mathf.Max(0f, FadeSeconds),
+        FadeSeconds = ModAudio.ClampFade(FadeSeconds),
         RandomStart = RandomStart,
         IsActive = IsActive,
         VolumeSliderId = VolumeSliderId?.Trim() ?? "",
@@ -251,10 +248,10 @@ public sealed class AudioVolumeSliderRegistration : IDisposable
 
     public float Value
     {
-        get => Mathf.Clamp01(ConfigEntry.Value);
+        get => ModAudio.ClampVolume(ConfigEntry.Value);
         set
         {
-            ConfigEntry.Value = Mathf.Clamp01(value);
+            ConfigEntry.Value = ModAudio.ClampVolume(value);
             ModAudio.Runtime?.RefreshVolumes();
         }
     }
@@ -346,6 +343,13 @@ public static class ModAudioEvents
                 context.ZoneName,
                 StringComparison.OrdinalIgnoreCase))
             InvokeSafely(PlayerZoneChanged, context, nameof(PlayerZoneChanged));
+        ModAudio.Runtime?.CircumstancesChanged();
+    }
+
+    internal static void ClearLocation()
+    {
+        if (CurrentPlayerLocation == null) return;
+        CurrentPlayerLocation = null;
         ModAudio.Runtime?.CircumstancesChanged();
     }
 
@@ -497,49 +501,60 @@ public static class ModAudio
         new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, AudioVolumeSliderRegistration>
         VolumeSliders = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, AudioVolumeSliderRegistration>
+        OwnerSliders = new(StringComparer.OrdinalIgnoreCase);
+    internal static int SliderRevision { get; private set; }
 
     internal static AudioFrameworkRuntime? Runtime { get; private set; }
 
+    internal static float ClampVolume(float value) => float.IsNaN(value) ? 0f : Mathf.Clamp01(value);
+    internal static float ClampFade(float seconds) =>
+        float.IsNaN(seconds) || float.IsInfinity(seconds) ? 0f : Mathf.Max(0f, seconds);
+
     public static float EffectsVolume
     {
-        get => Plugin.CustomEffectsVolume?.Value ?? 1f;
+        get => ClampVolume(Plugin.CustomEffectsVolume?.Value ?? 1f);
         set
         {
             if (Plugin.CustomEffectsVolume != null)
-                Plugin.CustomEffectsVolume.Value = Mathf.Clamp01(value);
+                Plugin.CustomEffectsVolume.Value = ClampVolume(value);
             Runtime?.RefreshVolumes();
         }
     }
 
     public static float AmbientVolume
     {
-        get => Plugin.CustomAmbientVolume?.Value ?? 1f;
+        get => ClampVolume(Plugin.CustomAmbientVolume?.Value ?? 1f);
         set
         {
             if (Plugin.CustomAmbientVolume != null)
-                Plugin.CustomAmbientVolume.Value = Mathf.Clamp01(value);
+                Plugin.CustomAmbientVolume.Value = ClampVolume(value);
             Runtime?.RefreshVolumes();
         }
     }
 
     public static float MusicVolume
     {
-        get => Plugin.CustomMusicVolume?.Value ?? 1f;
+        get => ClampVolume(Plugin.CustomMusicVolume?.Value ?? 1f);
         set
         {
             if (Plugin.CustomMusicVolume != null)
-                Plugin.CustomMusicVolume.Value = Mathf.Clamp01(value);
+                Plugin.CustomMusicVolume.Value = ClampVolume(value);
             Runtime?.RefreshVolumes();
         }
     }
 
     internal static void Initialize()
     {
-        if (Runtime != null)
-            return;
-        GameObject root = new("Silverpine Modding Tools Audio");
-        UnityEngine.Object.DontDestroyOnLoad(root);
-        Runtime = root.AddComponent<AudioFrameworkRuntime>();
+        if (Runtime == null)
+        {
+            Runtime = new AudioFrameworkRuntime();
+            // Configuration can also change outside the framework's sliders.
+            // Only touch Unity objects on the main thread.
+            Plugin.FrameworkConfig.SettingChanged += (_, _) => Runtime.VolumesDirty = true;
+            Plugin.FrameworkConfig.ConfigReloaded += (_, _) => Runtime.VolumesDirty = true;
+        }
+        Runtime.EnsureHost();
     }
 
     public static AudioVolumeSliderRegistration RegisterVolumeSlider(
@@ -658,9 +673,13 @@ public static class ModAudio
                 ownerId,
                 snapshot,
                 configEntry);
-            VolumeSliders[snapshot.Id] = registration;
             registrations.Add(registration);
         }
+        // Publish only after every Bind has succeeded, including an owner-wide
+        // slider being swapped from one ID to another in a single batch.
+        foreach (var registration in registrations)
+            VolumeSliders[registration.Id] = registration;
+        ReindexSliders();
         Runtime?.RefreshVolumes();
         return registrations;
     }
@@ -704,8 +723,10 @@ public static class ModAudio
                 ownerId.Trim(),
                 StringComparison.OrdinalIgnoreCase))
             .ToArray();
-        foreach (AudioVolumeSliderRegistration registration in owned)
-            UnregisterVolumeSlider(registration);
+        if (owned.Length == 0) return 0;
+        foreach (var registration in owned) VolumeSliders.Remove(registration.Id);
+        ReindexSliders();
+        Runtime?.RefreshVolumes();
         return owned.Length;
     }
 
@@ -1093,8 +1114,11 @@ public static class ModAudio
         if (string.IsNullOrWhiteSpace(ownerId))
             return;
         ownerId = ownerId.Trim();
-        foreach (var pending in PendingLoads.Values.Where(p => string.Equals(p.Owner, ownerId, StringComparison.OrdinalIgnoreCase)).ToArray())
-            pending.Cancel.Cancel();
+        foreach (var pair in PendingLoads.Where(p => string.Equals(p.Value.Owner, ownerId, StringComparison.OrdinalIgnoreCase)).ToArray())
+        {
+            PendingLoads.Remove(pair.Key);
+            pair.Value.Cancel.Cancel();
+        }
         Runtime?.StopOwner(ownerId, removeCues: true);
         foreach (AudioClipRegistration registration in Clips.Values
                      .Where(value => string.Equals(
@@ -1114,8 +1138,8 @@ public static class ModAudio
     {
         if (!IsExactRegistration(registration))
             return false;
-        Runtime?.RemoveClip(registration.ClipId);
         Clips.Remove(registration.ClipId);
+        Runtime?.RemoveClip(registration.ClipId);
         if (registration.DestroyOnUnregister && registration.Clip != null)
             UnityEngine.Object.Destroy(registration.Clip);
         return true;
@@ -1134,26 +1158,33 @@ public static class ModAudio
         if (!IsExactVolumeSliderRegistration(registration))
             return false;
         VolumeSliders.Remove(registration.Id);
+        ReindexSliders();
         Runtime?.RefreshVolumes();
         return true;
+    }
+
+    private static void ReindexSliders()
+    {
+        OwnerSliders.Clear();
+        foreach (var slider in VolumeSliders.Values)
+            if (slider.ApplyToAllOwnerAudio) OwnerSliders.Add(slider.OwnerId, slider);
+        SliderRevision++;
     }
 
     internal static IReadOnlyList<AudioVolumeSliderRegistration>
         SnapshotVolumeSliders()
     {
         var visible = new List<AudioVolumeSliderRegistration>();
-        foreach (AudioVolumeSliderRegistration registration in VolumeSliders.Values)
+        foreach (AudioVolumeSliderRegistration registration in VolumeSliders.Values.ToArray())
         {
             try
             {
-                if (registration.Definition.IsVisible?.Invoke() ?? true)
+                if (registration.IsRegistered && (registration.Definition.IsVisible?.Invoke() ?? true) && registration.IsRegistered)
                     visible.Add(registration);
             }
             catch (Exception exception)
             {
-                Plugin.Log.LogError(
-                    $"Audio slider visibility check '{registration.Id}' " +
-                    $"failed: {exception}");
+                FrameworkDiagnostics.Report(registration.OwnerId, "slider visibility " + registration.Id, exception);
             }
         }
         return visible
@@ -1171,14 +1202,7 @@ public static class ModAudio
         string volumeSliderId)
     {
         float multiplier = 1f;
-        AudioVolumeSliderRegistration? ownerWide = VolumeSliders.Values
-            .FirstOrDefault(value =>
-                value.ApplyToAllOwnerAudio &&
-                string.Equals(
-                    value.OwnerId,
-                    ownerId,
-                    StringComparison.OrdinalIgnoreCase));
-        if (ownerWide != null)
+        if (OwnerSliders.TryGetValue(ownerId, out var ownerWide))
             multiplier *= ownerWide.Value;
         if (!string.IsNullOrWhiteSpace(volumeSliderId) &&
             VolumeSliders.TryGetValue(
@@ -1269,8 +1293,7 @@ public static class ModAudio
 
     private static void EnsureRuntime()
     {
-        if (Runtime == null)
-            Initialize();
+        Initialize();
     }
 
     private static AudioType DetectAudioType(string path) =>
@@ -1286,23 +1309,44 @@ public static class ModAudio
 
     private static bool WildcardMatch(string value, string pattern)
     {
-        if (pattern.IndexOfAny(new[] { '*', '?' }) < 0)
-            return string.Equals(
-                value,
-                pattern,
-                StringComparison.OrdinalIgnoreCase);
-        string expression = "^" + Regex.Escape(pattern)
-            .Replace("\\*", ".*")
-            .Replace("\\?", ".") + "$";
-        return Regex.IsMatch(
-            value ?? "",
-            expression,
-            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        // Remember only the most recent star. No regex construction, cache
+        // churn or exponential backtracking when many map cues are polled.
+        value ??= "";
+        int i = 0, p = 0, star = -1, retry = 0;
+        while (i < value.Length)
+        {
+            if (p < pattern.Length && pattern[p] == '*') { star = p++; retry = i; }
+            else if (p < pattern.Length && (pattern[p] == '?' ||
+                char.ToUpperInvariant(pattern[p]) == char.ToUpperInvariant(value[i]))) { p++; i++; }
+            else if (star >= 0) { p = star + 1; i = ++retry; }
+            else return false;
+        }
+        while (p < pattern.Length && pattern[p] == '*') p++;
+        return p == pattern.Length;
     }
 }
 
-internal sealed class AudioFrameworkRuntime : MonoBehaviour
+// Registration and token identities outlive Silverpine's replaceable Unity hosts.
+internal sealed class AudioFrameworkHost : MonoBehaviour
 {
+    internal AudioFrameworkRuntime Service = null!;
+    private void Update() => Service.Tick();
+    private void OnDestroy() => Service?.ReleaseHost(this);
+}
+
+internal sealed class AudioFrameworkRuntime
+{
+    private AudioFrameworkHost? host;
+    private bool releasingHost;
+    internal volatile bool VolumesDirty;
+    internal void EnsureHost()
+    {
+        if (releasingHost) throw new InvalidOperationException("Mod audio is changing hosts. Retry after teardown.");
+        if (host != null) return;
+        host = FrameworkRuntime.EnsureHost().gameObject.AddComponent<AudioFrameworkHost>();
+        host.Service = this;
+    }
+
     private sealed class PlaybackState
     {
         internal long Token;
@@ -1349,6 +1393,10 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
         AccessTools.Field(typeof(SettingsUI), "audioMixer");
 
     private readonly Dictionary<long, PlaybackState> playbacks = new();
+    private readonly List<long> finished = new();
+    private readonly List<MusicCandidate> evaluatingCues = new();
+    private bool evaluating;
+    private float nextMixerCheck;
     private readonly Dictionary<long, MusicCandidate> directMusic = new();
     private readonly Dictionary<string, MusicCandidate> cues =
         new(StringComparer.OrdinalIgnoreCase);
@@ -1372,16 +1420,14 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
         AudioClip clip,
         AudioPlaybackOptions options)
     {
-        AudioMixerGroup? group = ResolveMixerGroup(options.Bus);
-
         long token = ++nextToken;
         GameObject root = new($"ModAudio_{ownerId}_{clipId}");
-        root.transform.SetParent(transform, worldPositionStays: false);
+        root.transform.SetParent(host!.transform, worldPositionStays: false);
         root.transform.position = options.Position;
         AudioSource source = root.AddComponent<AudioSource>();
         source.outputAudioMixerGroup = options.BypassSilverpineMixer
             ? null
-            : group;
+            : ResolveMixerGroup(options.Bus);
         source.clip = clip;
         source.volume = options.Volume *
             ModAudio.GetBusVolume(options.Bus) *
@@ -1476,6 +1522,8 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
         EvaluateMusic(force: true);
         return new MusicCueRegistration(ownerId, definition.Id, generation);
     }
+
+    internal bool HasPlayback(long token) => playbacks.ContainsKey(token);
 
     internal bool IsPlaybackActive(long token) =>
         playbacks.TryGetValue(token, out PlaybackState state) &&
@@ -1602,6 +1650,7 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
 
     internal void RefreshVolumes()
     {
+        VolumesDirty = false;
         foreach (PlaybackState state in playbacks.Values)
         {
             if (state.Source != null)
@@ -1621,15 +1670,24 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
         EvaluateMusic(force: true);
     }
 
-    private void Update()
+    internal void Tick()
     {
+        if (ModAudioEvents.CurrentDialogue is { } dialogue &&
+            (DialogBox.Instance == null || !DialogBox.Instance.isOpen || !DialogBox.Instance.isAnimatingText))
+            ModAudioEvents.EndDialogue(dialogue);
         UpdatePlayerLocation();
-        CleanupFinishedPlaybacks();
-        RebindMixerGroups();
+        if (playbacks.Count != 0) CleanupFinishedPlaybacks();
+        if ((playbacks.Count != 0 || currentMusic != null || outgoingMusic != null) &&
+            Time.unscaledTime >= nextMixerCheck)
+        {
+            nextMixerCheck = Time.unscaledTime + 0.25f;
+            RebindMixerGroups();
+        }
         CheckFinishedMusic();
-        EvaluateMusic(force: false);
-        RefreshVolumes();
-        MaintainNativeMusicMute();
+        if (musicDirty || cues.Count != 0) EvaluateMusic(force: false);
+        if (VolumesDirty) RefreshVolumes();
+        if (currentMusic != null || outgoingMusic != null || nativeMusicSource != null)
+            MaintainNativeMusicMute();
     }
 
     private void UpdatePlayerLocation()
@@ -1637,6 +1695,7 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
         if (Player.Instance == null)
         {
             hasPlayerLocation = false;
+            ModAudioEvents.ClearLocation();
             return;
         }
         Vector2Int position = Player.Instance.transform.GetVector2IntPosition();
@@ -1663,44 +1722,61 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
         lastPlayerPosition = position;
         lastPlayerZone = zone;
         ModAudioEvents.SetLocation(context);
-        musicDirty = true;
     }
 
     private void CleanupFinishedPlaybacks()
     {
-        foreach (PlaybackState state in playbacks.Values.ToArray())
+        finished.Clear();
+        foreach (PlaybackState state in playbacks.Values)
         {
             if (state.Source != null &&
                 (state.Source.loop || state.Source.isPlaying ||
                  Time.unscaledTime - state.StartedAt < 0.1f))
                 continue;
-            playbacks.Remove(state.Token);
-            DestroySource(state.Source);
+            finished.Add(state.Token);
         }
+        foreach (long token in finished) StopPlayback(token);
     }
 
     private void CheckFinishedMusic()
     {
-        if (currentMusic == null ||
-            currentMusic.Source == null ||
-            currentMusic.Source.loop ||
-            currentMusic.Source.isPlaying ||
-            Time.unscaledTime - currentMusic.StartedAt < 0.1f)
+        if (currentMusic == null || (currentMusic.Source != null &&
+            (currentMusic.Source.loop || currentMusic.Source.isPlaying ||
+             Time.unscaledTime - currentMusic.StartedAt < 0.1f)))
             return;
-        currentMusic.Candidate.Completed = true;
+        CompleteMusic(currentMusic.Candidate);
+    }
+
+    private void CompleteMusic(MusicCandidate ended)
+    {
+        ended.Completed = true;
+        if (ended.DirectToken != 0) directMusic.Remove(ended.DirectToken);
         musicDirty = true;
     }
 
     private void EvaluateMusic(bool force)
     {
+        // Handlers may register/stop music while conditions or change events
+        // are executing. Defer another pass rather than recursing into them.
+        if (evaluating || host == null) { musicDirty = true; return; }
         if (!force && !musicDirty && Time.unscaledTime < nextCueEvaluation)
             return;
         nextCueEvaluation = Time.unscaledTime + 0.2f;
         musicDirty = false;
+        evaluating = true;
+        try { SelectMusic(); }
+        finally { evaluatingCues.Clear(); evaluating = false; }
+    }
 
-        List<MusicCandidate> active = new();
-        active.AddRange(directMusic.Values.Where(value => !value.Completed));
-        foreach (MusicCandidate cue in cues.Values.ToArray())
+    private static bool Wins(MusicCandidate candidate, MusicCandidate? selected) =>
+        selected == null || candidate.Options.Priority > selected.Options.Priority ||
+        (candidate.Options.Priority == selected.Options.Priority && candidate.Sequence > selected.Sequence);
+
+    private void SelectMusic()
+    {
+        MusicCandidate? selected = null;
+        foreach (var cue in cues.Values) evaluatingCues.Add(cue);
+        foreach (MusicCandidate cue in evaluatingCues)
         {
             bool conditionActive = false;
             try
@@ -1719,16 +1795,17 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
                 }
             }
             if (!conditionActive)
+            {
                 cue.Completed = false;
+                cue.HasResumeTime = false;
+            }
             cue.WasConditionActive = conditionActive;
-            if (conditionActive && !cue.Completed)
-                active.Add(cue);
+            if (conditionActive && !cue.Completed && Wins(cue, selected)) selected = cue;
         }
 
-        MusicCandidate? selected = active
-            .OrderByDescending(value => value.Options.Priority)
-            .ThenByDescending(value => value.Sequence)
-            .FirstOrDefault();
+        if (musicDirty) return; // the snapshot was invalidated by a predicate
+        foreach (var direct in directMusic.Values)
+            if (!direct.Completed && Wins(direct, selected)) selected = direct;
         if (ReferenceEquals(selected, currentCandidate))
             return;
         TransitionTo(selected);
@@ -1738,7 +1815,7 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
     {
         if (musicTransition != null)
         {
-            StopCoroutine(musicTransition);
+            host!.StopCoroutine(musicTransition);
             musicTransition = null;
         }
         if (outgoingMusic != null)
@@ -1774,11 +1851,13 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
             if (old != null)
                 DestroySource(old.Source);
             outgoingMusic = null;
+            RefreshMusicVolumes();
             MaintainNativeMusicMute();
             ModAudioEvents.SetActiveMusic(selected?.PublicId);
             return;
         }
-        musicTransition = StartCoroutine(
+        MaintainNativeMusicMute();
+        musicTransition = host!.StartCoroutine(
             TransitionCoroutine(old, currentMusic, duration));
         ModAudioEvents.SetActiveMusic(selected?.PublicId);
     }
@@ -1786,7 +1865,7 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
     private MusicSourceState CreateMusicSource(MusicCandidate candidate)
     {
         GameObject root = new($"ModMusic_{candidate.OwnerId}_{candidate.PublicId}");
-        root.transform.SetParent(transform, worldPositionStays: false);
+        root.transform.SetParent(host!.transform, worldPositionStays: false);
         AudioSource source = root.AddComponent<AudioSource>();
         source.outputAudioMixerGroup = candidate.Options.BypassSilverpineMixer
             ? null
@@ -1897,15 +1976,18 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
         if (bus == ModAudioBus.Effects)
             group = AudioPlayer.Instance == null
                 ? null
-                : (AudioMixerGroup?)EffectMixerField.GetValue(AudioPlayer.Instance);
+                : (AudioMixerGroup?)EffectMixerField?.GetValue(AudioPlayer.Instance);
         else
-            group = MusicManager.Instance?.audioSource?.outputAudioMixerGroup;
+        {
+            var source = MusicManager.Instance == null ? null : MusicManager.Instance.audioSource;
+            group = source == null ? null : source.outputAudioMixerGroup;
+        }
         if (group != null)
             return group;
 
         AudioMixer? mixer = SettingsUI.Instance == null
             ? null
-            : (AudioMixer?)SettingsMixerField.GetValue(SettingsUI.Instance);
+            : (AudioMixer?)SettingsMixerField?.GetValue(SettingsUI.Instance);
         if (mixer == null)
             return null;
 
@@ -1937,7 +2019,8 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
     private void MaintainNativeMusicMute()
     {
         bool shouldMute = currentMusic != null || outgoingMusic != null;
-        AudioSource? source = MusicManager.Instance?.audioSource;
+        if (!shouldMute) { RestoreNativeMusicMute(); return; }
+        AudioSource? source = MusicManager.Instance == null ? null : MusicManager.Instance.audioSource;
         if (!ReferenceEquals(source, nativeMusicSource))
         {
             RestoreNativeMusicMute();
@@ -1947,10 +2030,8 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
         }
         if (nativeMusicSource == null)
             return;
-        if (shouldMute)
+        if (!nativeMusicSource.mute)
             nativeMusicSource.mute = true;
-        else
-            RestoreNativeMusicMute();
     }
 
     private void RestoreNativeMusicMute()
@@ -1966,15 +2047,27 @@ internal sealed class AudioFrameworkRuntime : MonoBehaviour
             UnityEngine.Object.Destroy(source.gameObject);
     }
 
-    private void OnDestroy()
+    internal void ReleaseHost(AudioFrameworkHost owner)
     {
+        if (!ReferenceEquals(host, owner)) return;
+        host = null;
         RestoreNativeMusicMute();
-        foreach (PlaybackState state in playbacks.Values)
-            DestroySource(state.Source);
-        if (currentMusic != null)
-            DestroySource(currentMusic.Source);
-        if (outgoingMusic != null)
-            DestroySource(outgoingMusic.Source);
+        // Sources are children of the destroyed root. Do not respawn it here.
+        playbacks.Clear();
+        directMusic.Clear();
+        currentCandidate = null;
+        currentMusic = outgoingMusic = null;
+        musicTransition = null;
+        hasPlayerLocation = false;
+        musicDirty = true;
+        releasingHost = true;
+        try
+        {
+            ModAudioEvents.ClearLocation();
+            if (ModAudioEvents.CurrentDialogue is { } dialogue) ModAudioEvents.EndDialogue(dialogue);
+            ModAudioEvents.SetActiveMusic(null);
+        }
+        finally { releasingHost = false; }
     }
 }
 
@@ -1988,6 +2081,8 @@ internal static class DialogueAudioEventPatch
         bool instant,
         ref IEnumerator __result)
     {
+        // Silverpine can stop the previous coroutine without disposing its iterator.
+        if (ModAudioEvents.CurrentDialogue is { } old) ModAudioEvents.EndDialogue(old);
         NeuralNPC speaker = NeuralNPC.currentActiveDialogNeuralNPC;
         if (speaker == null || __result == null)
             return;
@@ -2019,9 +2114,8 @@ internal static class DialogueAudioEventPatch
         }
         finally
         {
-            if (original is IDisposable disposable)
-                disposable.Dispose();
-            ModAudioEvents.EndDialogue(context);
+            try { (original as IDisposable)?.Dispose(); }
+            finally { ModAudioEvents.EndDialogue(context); }
         }
     }
 }
@@ -2035,6 +2129,9 @@ internal sealed class ModAudioSettingsWindow : ModToolBehaviour
         new(StringComparer.OrdinalIgnoreCase);
     private Vector2 scroll;
     private bool frameworkExpanded = true;
+    private List<IGrouping<string, AudioVolumeSliderRegistration>> groups = new();
+    private int sliderRevision = -1;
+    private float nextVisibilityCheck;
     private GUIStyle? titleStyle;
     private GUIStyle? labelStyle;
     private GUIStyle? groupStyle;
@@ -2078,11 +2175,15 @@ internal sealed class ModAudioSettingsWindow : ModToolBehaviour
         GUI.Label(new Rect(520f, 110f, 880f, 60f),
             "Mod Audio Settings", titleStyle);
 
-        IReadOnlyList<AudioVolumeSliderRegistration> injected =
-            ModAudio.SnapshotVolumeSliders();
-        var groups = injected
-            .GroupBy(value => value.OwnerId, StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        // Keep the same controls between layout, pointer events and repaint.
+        if (Event.current.type == EventType.Layout && GUIUtility.hotControl == 0 &&
+            (sliderRevision != ModAudio.SliderRevision || Time.unscaledTime >= nextVisibilityCheck))
+        {
+            sliderRevision = ModAudio.SliderRevision;
+            nextVisibilityCheck = Time.unscaledTime + 0.25f;
+            groups = ModAudio.SnapshotVolumeSliders()
+                .GroupBy(value => value.OwnerId, StringComparer.OrdinalIgnoreCase).ToList();
+        }
         float contentHeight = 75f + 115f;
         if (frameworkExpanded)
             contentHeight += 3f * 92f;
@@ -2110,12 +2211,12 @@ internal sealed class ModAudioSettingsWindow : ModToolBehaviour
             frameworkExpanded = !frameworkExpanded;
         if (frameworkExpanded)
         {
-            DrawVolumeSlider("Custom Effects", ModAudio.EffectsVolume,
-                value => ModAudio.EffectsVolume = value, content.width, ref y);
-            DrawVolumeSlider("Custom Ambience", ModAudio.AmbientVolume,
-                value => ModAudio.AmbientVolume = value, content.width, ref y);
-            DrawVolumeSlider("Custom Music", ModAudio.MusicVolume,
-                value => ModAudio.MusicVolume = value, content.width, ref y);
+            if (DrawVolumeSlider("Custom Effects", ModAudio.EffectsVolume, content.width, ref y) is float effects)
+                ModAudio.EffectsVolume = effects;
+            if (DrawVolumeSlider("Custom Ambience", ModAudio.AmbientVolume, content.width, ref y) is float ambient)
+                ModAudio.AmbientVolume = ambient;
+            if (DrawVolumeSlider("Custom Music", ModAudio.MusicVolume, content.width, ref y) is float music)
+                ModAudio.MusicVolume = music;
         }
 
         foreach (IGrouping<string, AudioVolumeSliderRegistration> group in groups)
@@ -2138,12 +2239,9 @@ internal sealed class ModAudioSettingsWindow : ModToolBehaviour
                 string label = registration.ApplyToAllOwnerAudio
                     ? registration.Label + " (Overall)"
                     : registration.Label;
-                DrawVolumeSlider(
-                    label,
-                    registration.Value,
-                    value => registration.Value = value,
-                    content.width,
-                    ref y);
+                if (DrawVolumeSlider(label, registration.Value, content.width, ref y) is float level &&
+                    registration.IsRegistered)
+                    registration.Value = level;
             }
         }
 
@@ -2179,10 +2277,9 @@ internal sealed class ModAudioSettingsWindow : ModToolBehaviour
         return clicked;
     }
 
-    private void DrawVolumeSlider(
+    private float? DrawVolumeSlider(
         string label,
         float value,
-        Action<float> set,
         float contentWidth,
         ref float y)
     {
@@ -2195,9 +2292,8 @@ internal sealed class ModAudioSettingsWindow : ModToolBehaviour
             value,
             0f,
             1f);
-        if (!Mathf.Approximately(updated, value))
-            set(updated);
         y += 92f;
+        return Mathf.Approximately(updated, value) ? null : updated;
     }
 
     private bool IsExpanded(string ownerId) =>

@@ -69,11 +69,7 @@ public sealed class SerializablePrefabRegistration
     /// initialization or controlled teardown, not while a save using it is loaded.
     /// </summary>
     public bool Unregister(bool destroyTemplate = false) =>
-        SerializablePrefabs.Unregister(
-            OwnerId,
-            PrefabName,
-            Template,
-            destroyTemplate);
+        SerializablePrefabs.Unregister(this, destroyTemplate);
 }
 
 /// <summary>
@@ -155,6 +151,7 @@ public static class SerializablePrefabs
 
     private static readonly Dictionary<string, SerializablePrefabRegistration>
         Registrations = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<GameObject, SerializablePrefabRegistration> Templates = new();
 
     private sealed class Alias
     {
@@ -202,7 +199,7 @@ public static class SerializablePrefabs
 
         if (Registrations.TryGetValue(
                 prefabName.Trim(),
-                out SerializablePrefabRegistration existing))
+                out var existing))
         {
             if (string.Equals(
                     existing.OwnerId,
@@ -217,6 +214,8 @@ public static class SerializablePrefabs
         }
 
         Dictionary<string, GameObject> native = GetNativeDictionary();
+        if (Templates.ContainsKey(template))
+            throw new InvalidOperationException("This template is already registered under a different prefab name. Use RegisterAlias for older saved names.");
         EnsureNativeNameAvailable(native, prefabName.Trim());
         return RegisterValidated(
             ownerId.Trim(),
@@ -257,6 +256,8 @@ public static class SerializablePrefabs
 
         Dictionary<string, GameObject> native = GetNativeDictionary();
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var templates = new HashSet<GameObject>();
+        var nativeNames = new HashSet<string>(native.Keys, StringComparer.OrdinalIgnoreCase);
         foreach (PrefabRegistrationBatch.Pending item in pending)
         {
             ValidateRequest(
@@ -271,7 +272,10 @@ public static class SerializablePrefabs
             if (Registrations.ContainsKey(name))
                 throw new InvalidOperationException(
                     $"Serializable prefab '{name}' is already registered.");
-            EnsureNativeNameAvailable(native, name);
+            if (!templates.Add(item.Template) || Templates.ContainsKey(item.Template))
+                throw new InvalidOperationException("A prefab template cannot be registered under multiple names.");
+            if (nativeNames.Contains(name))
+                throw new InvalidOperationException($"Silverpine already has a prefab named '{name}'.");
         }
 
         var added = new List<SerializablePrefabRegistration>();
@@ -289,74 +293,46 @@ public static class SerializablePrefabs
         catch
         {
             for (int index = added.Count - 1; index >= 0; index--)
-                Unregister(
-                    added[index].OwnerId,
-                    added[index].PrefabName,
-                    added[index].Template,
-                    destroyTemplate: false);
+                Unregister(added[index], destroyTemplate: false);
             throw;
         }
     }
 
     internal static bool Unregister(
-        string ownerId,
-        string prefabName,
-        GameObject template,
+        SerializablePrefabRegistration registration,
         bool destroyTemplate)
     {
-        if (!Registrations.TryGetValue(
-                prefabName,
-                out SerializablePrefabRegistration registration) ||
-            !string.Equals(
-                registration.OwnerId,
-                ownerId,
-                StringComparison.OrdinalIgnoreCase) ||
-            !ReferenceEquals(registration.Template, template))
+        string prefabName = registration.PrefabName;
+        GameObject template = registration.Template;
+        if (!Registrations.TryGetValue(prefabName, out var current) || !ReferenceEquals(current, registration))
             return false;
 
         Dictionary<string, GameObject> native = GetNativeDictionary();
-        string? nativeKey = native.Keys.FirstOrDefault(key =>
-            string.Equals(key, prefabName, StringComparison.OrdinalIgnoreCase));
-        if (nativeKey != null &&
-            ReferenceEquals(native[nativeKey], template))
-            native.Remove(nativeKey);
+        if (native.TryGetValue(prefabName, out var registered) && ReferenceEquals(registered, template))
+            native.Remove(prefabName);
 
         Registrations.Remove(prefabName);
+        Templates.Remove(template);
+        foreach (var alias in Aliases.Where(pair => ReferenceEquals(pair.Value.Target, registration)).ToArray())
+            Aliases.Remove(alias.Key);
         if (destroyTemplate && template != null)
             UnityEngine.Object.Destroy(template);
         return true;
     }
 
-    internal static bool IsManagedTemplate(GameObject gameObject)
+    internal static void ExcludeTemplates(HashSet<GameObject> objects)
     {
-        if (gameObject == null)
-            return false;
-        string name = SerializationManager.GetPrefabName(gameObject);
-        return Registrations.TryGetValue(
-                   name,
-                   out SerializablePrefabRegistration registration) &&
-               registration.Options.ExcludeTemplateFromSaves &&
-               ReferenceEquals(registration.Template, gameObject);
+        foreach (var entry in Templates)
+            if (entry.Value.Options.ExcludeTemplateFromSaves) objects.Remove(entry.Key);
     }
 
-    internal static GameObject RestoreLoadedInstance(GameObject gameObject)
+    internal static GameObject RestoreLoadedInstance(GameObject original, GameObject gameObject)
     {
-        if (gameObject == null)
-            return null!;
-
-        string name = SerializationManager.GetPrefabName(gameObject);
-        if (!Registrations.TryGetValue(
-                name,
-                out SerializablePrefabRegistration registration) ||
-            ReferenceEquals(registration.Template, gameObject))
-            return gameObject;
-
-        SerializablePrefabInstanceState state =
-            gameObject.GetComponent<SerializablePrefabInstanceState>() ??
-            gameObject.AddComponent<SerializablePrefabInstanceState>();
-        if (state.Restored)
-            return gameObject;
-        state.Restored = true;
+        // Use the source template, not the clone's mutable name. Native
+        // objects should never pay for name splitting or a second world pass.
+        if (Templates.Count == 0 || !Templates.TryGetValue(original, out var registration) ||
+            gameObject == null || ReferenceEquals(original, gameObject))
+            return gameObject!;
 
         try
         {
@@ -367,12 +343,12 @@ public static class SerializablePrefabs
         catch (Exception exception)
         {
             Plugin.Log.LogError(
-                $"Failed to restore serialized prefab '{name}' owned by " +
+                $"Failed to restore serialized prefab '{registration.PrefabName}' owned by " +
                 $"'{registration.OwnerId}': {exception}");
         }
         finally
         {
-            if (registration.Options.ActivateLoadedInstances &&
+            if (registration.Options.ActivateLoadedInstances && gameObject != null &&
                 !gameObject.activeSelf)
                 gameObject.SetActive(true);
         }
@@ -399,10 +375,13 @@ public static class SerializablePrefabs
         native.Add(prefabName, template);
         try
         {
+            Templates.Add(template, registration);
             Registrations.Add(prefabName, registration);
         }
         catch
         {
+            if (Templates.TryGetValue(template, out var added) && ReferenceEquals(added, registration))
+                Templates.Remove(template);
             native.Remove(prefabName);
             throw;
         }
@@ -472,18 +451,13 @@ internal static class SerializablePrefabAliasPatch
     }
 }
 
-internal sealed class SerializablePrefabInstanceState : MonoBehaviour
-{
-    internal bool Restored;
-}
-
 [HarmonyPatch(typeof(SerializationManager), "GetGameObjectsForSerialization")]
 internal static class SerializablePrefabTemplateSavePatch
 {
     private static void Postfix(ref HashSet<GameObject> __result)
     {
         if (__result != null)
-            __result.RemoveWhere(SerializablePrefabs.IsManagedTemplate);
+            SerializablePrefabs.ExcludeTemplates(__result);
     }
 }
 
@@ -498,11 +472,17 @@ internal static class SerializablePrefabDeserializePatch
         MethodInfo replacement = AccessTools.Method(
             typeof(SerializablePrefabDeserializePatch),
             nameof(InstantiateForDeserialize));
-        int patched = 0;
+        var claim = AccessTools.Method(typeof(ObjectPool), nameof(ObjectPool.Claim), new[] { typeof(GameObject), typeof(Vector3) });
+        int patched = 0, pooled = 0;
 
         foreach (CodeInstruction instruction in instructions)
         {
-            if (instruction.opcode == OpCodes.Call &&
+            if (instruction.Calls(claim))
+            {
+                instruction.operand = AccessTools.Method(typeof(SerializablePrefabDeserializePatch), nameof(ClaimForDeserialize));
+                pooled++;
+            }
+            else if (instruction.opcode == OpCodes.Call &&
                 instruction.operand is MethodInfo called &&
                 called.DeclaringType == typeof(UnityEngine.Object) &&
                 called.Name == nameof(UnityEngine.Object.Instantiate) &&
@@ -520,24 +500,17 @@ internal static class SerializablePrefabDeserializePatch
             yield return instruction;
         }
 
-        if (patched != 1)
-            Plugin.Log.LogError(
-                "Expected one Silverpine save-load prefab instantiation point, " +
-                $"but patched {patched}. Registered prefab restoration may be unsafe.");
+        if (patched != 1 || pooled != 1)
+            throw new InvalidOperationException($"Unexpected prefab load layout: {patched} instantiation and {pooled} pool sites.");
     }
 
-    private static void Postfix(List<GameObject> __result)
-    {
-        if (__result == null)
-            return;
-        foreach (GameObject gameObject in __result)
-            SerializablePrefabs.RestoreLoadedInstance(gameObject);
-    }
+    private static GameObject ClaimForDeserialize(GameObject original, Vector3 position) =>
+        SerializablePrefabs.RestoreLoadedInstance(original, ObjectPool.Claim(original, position));
 
     private static GameObject InstantiateForDeserialize(
         GameObject original,
         Vector3 position,
         Quaternion rotation) =>
-        SerializablePrefabs.RestoreLoadedInstance(
+        SerializablePrefabs.RestoreLoadedInstance(original,
             UnityEngine.Object.Instantiate(original, position, rotation));
 }

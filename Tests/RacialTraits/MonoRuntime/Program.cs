@@ -73,6 +73,7 @@ internal static class Program
             Check(ProbeTrait.Expired == 1, "native effect removal invokes the provider's expiry callback");
             Check(menu.GetRacialStatusEffect("modtools.racial:tests.missing.trait").Name == "Unavailable trait", "missing definition previews no longer throw native type-resolution errors");
             CheckStatusDisplay();
+            CheckOtherHooks();
             Console.WriteLine(passed + " Mono integration checks passed. Live Unity GUI rendering still requires an in-game check.");
             return 0;
         }
@@ -80,6 +81,29 @@ internal static class Program
     }
 
     private static int claims, releases;
+    private static bool NoPrefabAssets(ref UnityEngine.Object[] __result)
+    {
+        __result = Array.Empty<UnityEngine.Object>();
+        return false;
+    }
+    private static void CheckOtherHooks()
+    {
+        var harmony = new Harmony("tests.moddingtools.additional-hooks");
+        // The headless Mono process has no scene assets. The native static
+        // serializer initializer normally reads the prefab catalog from Unity.
+        harmony.Patch(AccessTools.Method(typeof(Resources), "LoadAll", new[] { typeof(string), typeof(Type) }),
+            prefix: new HarmonyMethod(typeof(Program), nameof(NoPrefabAssets)));
+        var hooks = typeof(RacialTraits).Assembly.GetTypes().Where(t =>
+            !t.Name.StartsWith("RacialTrait", StringComparison.Ordinal) &&
+            t.GetCustomAttributes(typeof(HarmonyPatch), false).Length != 0).ToArray();
+        foreach (var hook in hooks)
+        {
+            var patched = harmony.CreateClassProcessor(hook).Patch();
+            Check(patched != null && patched.Count > 0, "installed " + hook.Name + " on Silverpine Mono");
+        }
+        Check(hooks.Any(t => t.Name == "SerializablePrefabDeserializePatch") &&
+            hooks.Any(t => t.Name == "DialogueActionDrawPatch"), "prefab and conversation hook coverage");
+    }
     private sealed class VisualBoundary : Exception { }
     private static bool StopClaim() { claims++; throw new VisualBoundary(); }
     private static bool SkipCoroutine(ref Coroutine __result) { releases++; __result = null!; return false; }

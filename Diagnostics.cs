@@ -48,12 +48,12 @@ public static class FrameworkDiagnostics
         Record(ownerId + ": " + operation + " — " + exception.GetType().Name + ": " + exception.Message);
     internal static void Record(string message)
     {
+        if (message.Length > 1191) message = message.Substring(0, 1191);
         lock (gate)
         {
             if (message == lastMessage && (DateTime.UtcNow - lastMessageAt).TotalSeconds < 5) return;
             lastMessage = message; lastMessageAt = DateTime.UtcNow;
-            string value = DateTime.Now.ToString("HH:mm:ss") + " " + message;
-            recent.Enqueue(value.Length > 1200 ? value.Substring(0, 1200) : value);
+            recent.Enqueue(DateTime.Now.ToString("HH:mm:ss") + " " + message);
             while (recent.Count > 100) recent.Dequeue();
         }
     }
@@ -102,7 +102,32 @@ public static class FrameworkDiagnostics
 internal sealed class FrameworkStatusWindow : ModToolBehaviour
 {
     private Vector2 scroll;
-    private ModInventorySnapshot? inventory;
+    private string[]? inventoryRows;
+    private readonly List<string> features = new();
+    private readonly List<string> menus = new();
+    private IReadOnlyList<string> warnings = Array.Empty<string>();
+    private IReadOnlyList<string> errors = Array.Empty<string>();
+    private float nextRefresh;
+
+    private void RefreshRows()
+    {
+        nextRefresh = Time.unscaledTime + 0.5f;
+        if (inventoryRows == null)
+        {
+            var inventory = ModInventory.Capture();
+            inventoryRows = inventory.Mods.Select(info =>
+                info.Name + " " + info.Version + " (" + info.Id + "; " + info.Kind + ")")
+                .Concat(inventory.Warnings).ToArray();
+        }
+        features.Clear();
+        foreach (var feature in FrameworkDiagnostics.Features)
+            features.Add(feature.Id + ": " + (feature.Available ? "Ready" : "Unavailable — " + feature.Detail));
+        menus.Clear();
+        foreach (var entry in ModdingToolsMenu.Snapshot()) menus.Add("Main: " + entry.Label + " (" + entry.Id + ")");
+        foreach (var entry in InventoryModTools.Snapshot()) menus.Add("Inventory: " + entry.Label + " (" + entry.Id + ")");
+        warnings = ModSaveData.Warnings;
+        errors = FrameworkDiagnostics.RecentErrors;
+    }
     internal static void Open(ModToolSession session)
     {
         var root = new GameObject("ModdingToolsFrameworkStatus");
@@ -116,6 +141,8 @@ internal sealed class FrameworkStatusWindow : ModToolBehaviour
     private void OnGUI()
     {
         if (FrameworkSession == null || FrameworkSession.IsClosed) return;
+        if (inventoryRows == null || (Event.current.type == EventType.Layout && Time.unscaledTime >= nextRefresh))
+            RefreshRows();
         using var scope = ModGui.BeginScaled();
         GUI.enabled = true;
         GUI.color = Color.white;
@@ -134,20 +161,15 @@ internal sealed class FrameworkStatusWindow : ModToolBehaviour
         GUILayout.Label("World input: " + InventoryModTools.IsCollectingWorldInput);
         GUILayout.Label("Music: " + (ModAudioEvents.ActiveMusicId ?? "none"));
         GUILayout.Label("Features", GUI.skin.box);
-        foreach (var feature in FrameworkDiagnostics.Features)
-            GUILayout.Label(feature.Id + ": " + (feature.Available ? "Ready" : "Unavailable — " + feature.Detail));
+        foreach (string feature in features) GUILayout.Label(feature);
         GUILayout.Label("Loaded plugins and installed patcher assemblies", GUI.skin.box);
-        inventory ??= ModInventory.Capture();
-        foreach (var info in inventory.Mods)
-            GUILayout.Label(info.Name + " " + info.Version + " (" + info.Id + "; " + info.Kind + ")");
-        foreach (string warning in inventory.Warnings) GUILayout.Label(warning);
+        foreach (string row in inventoryRows!) GUILayout.Label(row);
         GUILayout.Label("Registered menus", GUI.skin.box);
-        foreach (var entry in ModdingToolsMenu.Snapshot()) GUILayout.Label("Main: " + entry.Label + " (" + entry.Id + ")");
-        foreach (var entry in InventoryModTools.Snapshot()) GUILayout.Label("Inventory: " + entry.Label + " (" + entry.Id + ")");
+        foreach (string menu in menus) GUILayout.Label(menu);
         GUILayout.Label("Save compatibility", GUI.skin.box);
-        foreach (string issue in ModSaveData.Warnings) GUILayout.Label(issue);
+        foreach (string issue in warnings) GUILayout.Label(issue);
         GUILayout.Label("Recent errors (latest 100)", GUI.skin.box);
-        foreach (string error in FrameworkDiagnostics.RecentErrors) GUILayout.Label(error);
+        foreach (string error in errors) GUILayout.Label(error);
         GUILayout.EndScrollView();
         GUILayout.EndArea();
     }

@@ -43,9 +43,12 @@ public static class ModSaveData
     private static readonly HashSet<string> failed = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> missing = new(StringComparer.OrdinalIgnoreCase);
     private static readonly List<string> warnings = new();
+    private static readonly HashSet<string> warningSet = new(StringComparer.Ordinal);
     private static bool protectCompanion;
-    private static string? loadedPath;
-    private static string? backedUpPath;
+    private static bool loadedWorld;
+    private static readonly HashSet<string> backedUpPaths = new(StringComparer.OrdinalIgnoreCase);
+    private static bool loading;
+    private const int MaximumRecords = 10000;
     private static bool notify;
     public static IReadOnlyList<string> Warnings => warnings.ToArray();
     public static IReadOnlyList<string> MissingPrefabs => missing.OrderBy(x => x).ToArray();
@@ -65,10 +68,12 @@ public static class ModSaveData
             throw new InvalidOperationException("Save data ID '" + copy.Id + "' belongs to another mod.");
         var registration = new Registration { Owner = ownerId, Definition = copy };
         registrations[copy.Id] = registration;
-        if (loadedPath != null)
+        failed.Remove(copy.Id); // a corrected provider may retry the original payload
+        if (loading || loadedWorld || (!protectCompanion && records.ContainsKey(copy.Id)))
         {
             Reset(registration);
-            Restore(registration);
+            if (!loading && registrations.TryGetValue(copy.Id, out var attached) && ReferenceEquals(attached, registration))
+                Restore(registration);
         }
         return new ModRegistration(() =>
         {
@@ -78,7 +83,7 @@ public static class ModSaveData
     }
     private static void Warn(string message)
     {
-        if (!warnings.Contains(message)) warnings.Add(message);
+        if (warningSet.Add(message)) warnings.Add(message);
         FrameworkDiagnostics.Record(message); notify = true;
     }
     internal static void ReportMissingPrefab(string name)
@@ -88,14 +93,16 @@ public static class ModSaveData
     public static void ResetForNewGame()
     {
         records = new(StringComparer.OrdinalIgnoreCase);
-        failed.Clear(); missing.Clear(); warnings.Clear();
-        protectCompanion = false; loadedPath = null; backedUpPath = null; notify = false;
-        foreach (var registration in registrations.Values.ToArray()) Reset(registration);
+        failed.Clear(); missing.Clear(); warnings.Clear(); warningSet.Clear();
+        protectCompanion = loading = loadedWorld = false; backedUpPaths.Clear(); notify = false;
+        foreach (var registration in registrations.Values.ToArray())
+            if (registrations.TryGetValue(registration.Definition.Id, out var current) && ReferenceEquals(current, registration))
+                Reset(registration);
     }
     internal static void BeforeLoad(string path)
     {
         ResetForNewGame();
-        loadedPath = Path.GetFullPath(path);
+        loading = true;
         string companion = CompanionPath(path);
         if (!File.Exists(companion)) return;
         try
@@ -113,8 +120,18 @@ public static class ModSaveData
     }
     internal static void AfterLoad()
     {
-        foreach (var registration in registrations.Values.ToArray()) Restore(registration);
+        loading = false;
+        loadedWorld = true;
+        foreach (var registration in registrations.Values.ToArray())
+            if (registrations.TryGetValue(registration.Definition.Id, out var current) && ReferenceEquals(current, registration))
+                Restore(registration);
         Invoke(Loaded, "load notification");
+    }
+    internal static void FailedLoad()
+    {
+        loading = loadedWorld = false;
+        protectCompanion = true;
+        Warn("The native load failed. Reload a known good save before continuing; mod data is protected.");
     }
     private static void Reset(Registration registration)
     {
@@ -148,12 +165,12 @@ public static class ModSaveData
     internal static void BeforeSave(string path)
     {
         if (missing.Count == 0 && !protectCompanion && failed.Count == 0) return;
-        if (!File.Exists(path) || string.Equals(backedUpPath, Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase)) return;
+        if (!File.Exists(path) || backedUpPaths.Contains(Path.GetFullPath(path))) return;
         // Preserve the native save/companion pair before native code can overwrite skipped objects.
         string backup = path + ".moddingtools-recovery-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff") + "-" + Guid.NewGuid().ToString("N").Substring(0, 8);
         File.Copy(path, backup, false);
         if (File.Exists(CompanionPath(path))) File.Copy(CompanionPath(path), CompanionPath(backup), false);
-        backedUpPath = Path.GetFullPath(path);
+        backedUpPaths.Add(Path.GetFullPath(path));
         Warn("A recovery copy was kept as " + Path.GetFileName(backup) + ".");
     }
     internal static void AfterSave(string path)
@@ -167,7 +184,8 @@ public static class ModSaveData
         foreach (var registration in registrations.Values.ToArray())
         {
             var definition = registration.Definition;
-            if (failed.Contains(definition.Id)) continue;
+            if (failed.Contains(definition.Id) || !registrations.TryGetValue(definition.Id, out var current) ||
+                !ReferenceEquals(current, registration)) continue;
             try
             {
                 output[definition.Id] = new Record { Owner = registration.Owner, Version = definition.CurrentVersion,
@@ -175,7 +193,19 @@ public static class ModSaveData
             }
             catch (Exception ex) { Warn(registration.Owner + ": capture failed; previous payload retained: " + ex.Message); }
         }
-        if (output.Count > 0) WriteCompanion(CompanionPath(path), HashFile(path), output);
+        string companion = CompanionPath(path);
+        try
+        {
+            // Reused quicksave/autosave slots can still contain a previous
+            // world's companion even when this world has no extension data.
+            if (output.Count > 0 || File.Exists(companion))
+                WriteCompanion(companion, HashFile(path), output);
+        }
+        catch (Exception ex)
+        {
+            Warn("The native save completed, but mod data could not be written. Keep a matching backup pair. " + ex.Message);
+            throw;
+        }
         records = output;
         Invoke(Saved, "save notification");
     }
@@ -193,7 +223,7 @@ public static class ModSaveData
         if (reader.ReadString() != "ModdingTools.SaveData.1") throw new InvalidDataException("Unknown companion format.");
         if (!reader.ReadBytes(32).SequenceEqual(expectedHash)) throw new InvalidDataException("Companion does not match this native save.");
         int count = reader.ReadInt32();
-        if (count < 0 || count > 10000) throw new InvalidDataException("Invalid payload count.");
+        if (count < 0 || count > MaximumRecords) throw new InvalidDataException("Invalid payload count.");
         var result = new Dictionary<string, Record>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < count; i++)
         {
@@ -207,6 +237,7 @@ public static class ModSaveData
     }
     internal static void WriteCompanion(string path, byte[] hash, Dictionary<string, Record> data)
     {
+        if (data.Count > MaximumRecords) throw new InvalidDataException("Too many mod save payloads.");
         string temporary = path + ".tmp-" + Guid.NewGuid().ToString("N");
         try
         {
@@ -214,9 +245,11 @@ public static class ModSaveData
             {
                 writer.Write("ModdingTools.SaveData.1"); writer.Write(hash); writer.Write(data.Count);
                 foreach (var entry in data.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
-                { writer.Write(entry.Key); writer.Write(entry.Value.Owner); writer.Write(entry.Value.Version); writer.Write(entry.Value.Payload); }
+                {
+                    writer.Write(entry.Key); writer.Write(entry.Value.Owner); writer.Write(entry.Value.Version); writer.Write(entry.Value.Payload);
+                    if (writer.BaseStream.Length > 64 * 1024 * 1024) throw new InvalidDataException("Companion exceeds 64 MiB.");
+                }
                 writer.Flush();
-                if (writer.BaseStream.Length > 64 * 1024 * 1024) throw new InvalidDataException("Companion exceeds 64 MiB.");
             }
             if (File.Exists(path)) File.Replace(temporary, path, path + ".bak");
             else File.Move(temporary, path);
@@ -235,13 +268,24 @@ public static class ModSaveData
 internal static class ModSaveLoadPatch
 {
     private static void Prefix(string path) => FrameworkDiagnostics.Invoke(Plugin.PluginGuid, "read mod save data", () => ModSaveData.BeforeLoad(path));
-    private static void Postfix() => FrameworkDiagnostics.Invoke(Plugin.PluginGuid, "restore mod save data", ModSaveData.AfterLoad);
+    private static void Postfix(bool __runOriginal)
+    {
+        if (__runOriginal) FrameworkDiagnostics.Invoke(Plugin.PluginGuid, "restore mod save data", ModSaveData.AfterLoad);
+        else ModSaveData.FailedLoad();
+    }
+    private static void Finalizer(Exception? __exception)
+    {
+        if (__exception != null) ModSaveData.FailedLoad();
+    }
 }
 [HarmonyPatch(typeof(SerializationManager), nameof(SerializationManager.Save))]
 internal static class ModSaveWritePatch
 {
     private static void Prefix(string path) => ModSaveData.BeforeSave(path);
-    private static void Postfix(string path) => FrameworkDiagnostics.Invoke(Plugin.PluginGuid, "write mod save data", () => ModSaveData.AfterSave(path));
+    private static void Postfix(string path, bool __runOriginal)
+    {
+        if (__runOriginal) FrameworkDiagnostics.Invoke(Plugin.PluginGuid, "write mod save data", () => ModSaveData.AfterSave(path));
+    }
 }
 [HarmonyPatch(typeof(MainMenuUI), "Start")]
 internal static class ModSaveNewGamePatch

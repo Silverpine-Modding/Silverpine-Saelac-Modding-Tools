@@ -18,6 +18,7 @@ public enum ModToolCloseReason { Normal, EmergencyEscape, HostDestroyed }
 public sealed class ModToolSession : IDisposable
 {
     private Action? release;
+    private bool handlingEscape;
 
     internal ModToolSession(string id, Action releaseAction)
     {
@@ -59,9 +60,14 @@ public sealed class ModToolSession : IDisposable
 
         if (reason == ModToolCloseReason.EmergencyEscape && EscapeHandler != null)
         {
+            if (handlingEscape) return;
             bool handled = false;
-            FrameworkDiagnostics.Invoke(Id, "tool Escape handler", () => handled = EscapeHandler());
-            if (handled) return;
+            handlingEscape = true;
+            try { handled = EscapeHandler(); }
+            catch (Exception ex) { FrameworkDiagnostics.Report(Id, "tool Escape handler", ex); }
+            finally { handlingEscape = false; }
+            // A handler can close synchronously (and even open a different tool).
+            if (handled || IsClosed) return;
         }
 
         release = null;
@@ -142,9 +148,9 @@ public sealed class ModGuiScope : IDisposable
 
     internal ModGuiScope(float designWidth, float designHeight)
     {
-        if (designWidth <= 0f)
+        if (!(designWidth > 0f) || float.IsInfinity(designWidth))
             throw new ArgumentOutOfRangeException(nameof(designWidth));
-        if (designHeight <= 0f)
+        if (!(designHeight > 0f) || float.IsInfinity(designHeight))
             throw new ArgumentOutOfRangeException(nameof(designHeight));
 
         matrix = GUI.matrix;

@@ -58,6 +58,7 @@ public static class DialogueInputActors
 {
     private static readonly Dictionary<string, DialogueInputActorRegistration>
         Registrations = new(StringComparer.OrdinalIgnoreCase);
+    private static DialogueInputActorRegistration[]? ordered;
 
     public static DialogueInputActorRegistration Register(
         string ownerId,
@@ -79,6 +80,7 @@ public static class DialogueInputActors
 
         var registration = new DialogueInputActorRegistration(ownerId, snapshot);
         Registrations[snapshot.Id] = registration;
+        ordered = null;
         return registration;
     }
 
@@ -160,6 +162,7 @@ public static class DialogueInputActors
     {
         if (!IsExactRegistration(registration))
             return false;
+        ordered = null;
         return Registrations.Remove(registration.Id);
     }
 
@@ -167,15 +170,15 @@ public static class DialogueInputActors
         out DialogueInputActorRegistration? active,
         out NeuralNPC? npc)
     {
-        foreach (DialogueInputActorRegistration registration in
-                 Registrations.Values
-                     .OrderBy(value => value.Definition.Order)
-                     .ThenBy(value => value.Id, StringComparer.OrdinalIgnoreCase))
+        ordered ??= Registrations.Values.OrderBy(value => value.Definition.Order)
+            .ThenBy(value => value.Id, StringComparer.OrdinalIgnoreCase).ToArray();
+        foreach (DialogueInputActorRegistration registration in ordered)
         {
+            if (!registration.IsRegistered) continue;
             try
             {
                 NeuralNPC? candidate = registration.Definition.GetNpc!();
-                if (candidate == null)
+                if (candidate == null || !registration.IsRegistered)
                     continue;
                 active = registration;
                 npc = candidate;

@@ -4,7 +4,6 @@ using HarmonyLib;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -69,7 +68,7 @@ public sealed class DialogueActionDefinition
         RequireNpc = RequireNpc,
         IsVisible = IsVisible,
         AllowInContinueOnlyMode = AllowInContinueOnlyMode,
-        ReplacesNativeLabel = ReplacesNativeLabel.Trim(),
+        ReplacesNativeLabel = ReplacesNativeLabel?.Trim() ?? "",
         OnSelected = OnSelected
     };
 }
@@ -104,6 +103,7 @@ public static class DialogueActions
 {
     private static readonly Dictionary<string, DialogueActionRegistration>
         Registrations = new(StringComparer.OrdinalIgnoreCase);
+    private static DialogueActionRegistration[]? ordered;
 
     public static DialogueActionRegistration Register(
         string ownerId,
@@ -160,6 +160,7 @@ public static class DialogueActions
             Registrations[snapshot.Id] = registration;
             added.Add(registration);
         }
+        ordered = null;
         return added;
     }
 
@@ -218,19 +219,22 @@ public static class DialogueActions
     {
         if (!IsExactRegistration(registration))
             return false;
+        ordered = null;
         return Registrations.Remove(registration.Id);
     }
 
     internal static IReadOnlyList<UpperButtonOption> BuildOptions(
         DialogBox dialogBox)
     {
+        if (Registrations.Count == 0) return Array.Empty<UpperButtonOption>();
         var context = new DialogueActionContext(dialogBox);
-        var options = new List<UpperButtonOption>();
-        foreach (DialogueActionRegistration registration in Registrations.Values
-                     .OrderBy(value => value.Order)
-                     .ThenBy(value => value.Label, StringComparer.OrdinalIgnoreCase)
-                     .ThenBy(value => value.Id, StringComparer.OrdinalIgnoreCase))
+        var options = new List<UpperButtonOption>(Registrations.Count);
+        ordered ??= Registrations.Values.OrderBy(value => value.Order)
+            .ThenBy(value => value.Label, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(value => value.Id, StringComparer.OrdinalIgnoreCase).ToArray();
+        foreach (DialogueActionRegistration registration in ordered)
         {
+            if (!registration.IsRegistered) continue;
             DialogueActionDefinition definition = registration.Definition;
             if (definition.RequireNpc && !context.HasNpc)
                 continue;
@@ -248,126 +252,12 @@ public static class DialogueActions
                 continue;
             }
 
+            if (!registration.IsRegistered) continue;
             options.Add(new FrameworkUpperButtonOption(
-                registration.Label,
+                registration,
                 () => Invoke(registration, context)));
         }
         return options;
-    }
-
-    internal static bool IsAllowedInContinueOnlyMode(
-        DialogBox dialogBox,
-        string label)
-    {
-        if (string.IsNullOrEmpty(label))
-            return false;
-        var context = new DialogueActionContext(dialogBox);
-        foreach (DialogueActionRegistration registration in Registrations.Values)
-        {
-            DialogueActionDefinition definition = registration.Definition;
-            if (!definition.AllowInContinueOnlyMode ||
-                !string.Equals(
-                    definition.Label,
-                    label,
-                    StringComparison.OrdinalIgnoreCase) ||
-                (definition.RequireNpc && !context.HasNpc))
-                continue;
-            try
-            {
-                if (definition.IsVisible?.Invoke(context) ?? true)
-                    return true;
-            }
-            catch (Exception exception)
-            {
-                Plugin.Log.LogError(
-                    $"Dialogue action continue-only visibility failed for " +
-                    $"'{registration.Id}' owned by " +
-                    $"'{registration.OwnerId}': {exception}");
-            }
-        }
-        return false;
-    }
-
-    internal static void RestoreContinueOnlyButtons(
-        DialogBox dialogBox,
-        LayoutGroup layout)
-    {
-        foreach (Button button in layout.GetComponentsInChildren<Button>(
-                     includeInactive: true))
-        {
-            TextMeshProUGUI? label =
-                button.GetComponentInChildren<TextMeshProUGUI>(
-                    includeInactive: true);
-            if (label != null && IsAllowedInContinueOnlyMode(
-                    dialogBox,
-                    label.text))
-                button.interactable = true;
-        }
-    }
-
-    internal static void RemoveReplacedNativeButtons(
-        DialogBox dialogBox,
-        LayoutGroup layout)
-    {
-        var context = new DialogueActionContext(dialogBox);
-        foreach (DialogueActionRegistration registration in Registrations.Values)
-        {
-            DialogueActionDefinition definition = registration.Definition;
-            if (string.IsNullOrWhiteSpace(definition.ReplacesNativeLabel) ||
-                (definition.RequireNpc && !context.HasNpc))
-                continue;
-            try
-            {
-                if (!(definition.IsVisible?.Invoke(context) ?? true))
-                    continue;
-            }
-            catch (Exception exception)
-            {
-                Plugin.Log.LogError(
-                    $"Dialogue action native replacement visibility failed " +
-                    $"for '{registration.Id}' owned by " +
-                    $"'{registration.OwnerId}': {exception}");
-                continue;
-            }
-
-            List<Button> matches = layout
-                .GetComponentsInChildren<Button>(includeInactive: true)
-                .Where(button =>
-                {
-                    TextMeshProUGUI? label =
-                        button.GetComponentInChildren<TextMeshProUGUI>(
-                            includeInactive: true);
-                    return label != null &&
-                        (string.Equals(
-                            label.text,
-                            definition.ReplacesNativeLabel,
-                            StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(
-                            label.text,
-                            definition.Label,
-                            StringComparison.OrdinalIgnoreCase));
-                })
-                .ToList();
-            if (matches.Count < 2)
-                continue;
-
-            Button? keep = matches.LastOrDefault(button =>
-            {
-                TextMeshProUGUI? label =
-                    button.GetComponentInChildren<TextMeshProUGUI>(
-                        includeInactive: true);
-                return label != null && string.Equals(
-                    label.text,
-                    definition.Label,
-                    StringComparison.OrdinalIgnoreCase);
-            });
-            keep ??= matches[^1];
-            foreach (Button button in matches)
-            {
-                if (button != keep)
-                    UnityEngine.Object.Destroy(button.gameObject);
-            }
-        }
     }
 
     private static void Invoke(
@@ -415,9 +305,11 @@ public static class DialogueActions
 
 internal sealed class FrameworkUpperButtonOption : UpperButtonOption
 {
-    internal FrameworkUpperButtonOption(string label, Action callback)
-        : base(label, callback)
+    internal DialogueActionRegistration Registration { get; }
+    internal FrameworkUpperButtonOption(DialogueActionRegistration registration, Action callback)
+        : base(registration.Label, callback)
     {
+        Registration = registration;
     }
 }
 
@@ -438,9 +330,10 @@ internal sealed class DialogueActionScrollLayout : MonoBehaviour
     private CanvasGroup pinnedCanvas = null!;
     private CanvasGroup viewportCanvas = null!;
     private ScrollRect scrollRect = null!;
+    private readonly List<(Button Button, DialogueActionRegistration Action)> continueButtons = new();
 
     internal bool IsActionMenuVisible =>
-        contentCanvas != null && contentCanvas.alpha > 0.001f;
+        contentCanvas != null && contentCanvas.alpha > 0.001f && content.gameObject.activeInHierarchy;
 
     internal static DialogueActionScrollLayout Ensure(LayoutGroup contentLayout)
     {
@@ -551,25 +444,46 @@ internal sealed class DialogueActionScrollLayout : MonoBehaviour
         return layout;
     }
 
-    internal void PinLeaveButton()
+    internal void BindButtons(List<UpperButtonOption> options, int previousCount)
     {
-        Transform? leave = null;
-        foreach (Transform child in content)
+        continueButtons.Clear();
+        // Destroy is deferred: an earlier DrawUpperButtons (including OpenBox
+        // in this same frame) may still have children in the layout.
+        int count = content.childCount;
+        if (previousCount >= count) return;
+        for (int i = previousCount - 1; i >= 0; i--)
+            Retire(content.GetChild(i), alreadyDestroyed: true);
+        while (pinnedRoot.childCount > 0) Retire(pinnedRoot.GetChild(0));
+
+        // Silverpine inserts Leave and optional debug choices before the
+        // supplied list, then appends Give Item and Give Gold. Verify the
+        // supplied rows before associating permissions with specific buttons.
+        var replacements = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var injected = new HashSet<Transform>();
+        int start = content.childCount - options.Count - 2;
+        if (start > 0)
         {
-            TextMeshProUGUI? label =
-                child.GetComponentInChildren<TextMeshProUGUI>(includeInactive: true);
-            if (label != null &&
-                string.Equals(
-                    label.text,
-                    "Leave",
-                    StringComparison.OrdinalIgnoreCase))
+            for (int i = 0; i < options.Count; i++)
             {
-                leave = child;
-                break;
+                if (!(options[i] is FrameworkUpperButtonOption option)) continue;
+                var row = content.GetChild(start + i);
+                var button = row.GetComponent<Button>();
+                if (button == null || Label(row) != option.label) continue;
+                injected.Add(row);
+                var registration = option.Registration;
+                if (registration.Definition.AllowInContinueOnlyMode) continueButtons.Add((button, registration));
+                string replace = registration.Definition.ReplacesNativeLabel;
+                if (replace.Length != 0) replacements.Add(replace);
             }
         }
-        if (leave == null)
-            return;
+        Transform leave = content.GetChild(0);
+        if (!string.Equals(Label(leave), "Leave", StringComparison.OrdinalIgnoreCase)) return;
+        if (replacements.Count > 0)
+            for (int i = content.childCount - 1; i > 0; i--)
+            {
+                var row = content.GetChild(i);
+                if (!injected.Contains(row) && replacements.Contains(Label(row))) Retire(row);
+            }
 
         LayoutRebuilder.ForceRebuildLayoutImmediate(content);
         RectTransform leaveRect = (RectTransform)leave;
@@ -579,11 +493,6 @@ internal sealed class DialogueActionScrollLayout : MonoBehaviour
         if (nativeHeight <= 1f)
             nativeHeight = DefaultPinnedHeight;
 
-        foreach (Transform oldPinned in pinnedRoot)
-        {
-            oldPinned.gameObject.SetActive(false);
-            UnityEngine.Object.Destroy(oldPinned.gameObject);
-        }
         leave.SetParent(pinnedRoot, worldPositionStays: false);
         leave.gameObject.SetActive(true);
 
@@ -591,8 +500,25 @@ internal sealed class DialogueActionScrollLayout : MonoBehaviour
         viewport.offsetMax = new Vector2(0f, -(nativeHeight + PinnedSpacing));
         LayoutRebuilder.ForceRebuildLayoutImmediate(pinnedRoot);
         LayoutRebuilder.ForceRebuildLayoutImmediate(content);
+        scrollRect.StopMovement();
         scrollRect.verticalNormalizedPosition = 1f;
         MirrorCanvasState();
+    }
+
+    private static string Label(Transform row) =>
+        row.GetComponentInChildren<TextMeshProUGUI>(true)?.text ?? "";
+
+    private void Retire(Transform row, bool alreadyDestroyed = false)
+    {
+        row.gameObject.SetActive(false);
+        row.SetParent(transform, false);
+        if (!alreadyDestroyed) Destroy(row.gameObject);
+    }
+
+    internal void RestoreContinueOnlyButtons()
+    {
+        foreach (var pair in continueButtons)
+            if (pair.Button != null && pair.Action.IsRegistered) pair.Button.interactable = true;
     }
 
     private void LateUpdate()
@@ -603,25 +529,19 @@ internal sealed class DialogueActionScrollLayout : MonoBehaviour
             return;
         }
         MirrorCanvasState();
-        if (IsActionMenuVisible && DialogBox.Instance != null)
-        {
-            LayoutGroup? layout = content.GetComponent<LayoutGroup>();
-            if (layout != null)
-                DialogueActions.RestoreContinueOnlyButtons(
-                    DialogBox.Instance,
-                    layout);
-        }
     }
 
     private void MirrorCanvasState()
     {
-        if (contentCanvas == null || pinnedCanvas == null)
-            return;
-        pinnedCanvas.alpha = contentCanvas.alpha;
-        pinnedCanvas.interactable = contentCanvas.interactable;
-        pinnedCanvas.blocksRaycasts = contentCanvas.blocksRaycasts;
-        viewportCanvas.interactable = contentCanvas.interactable;
-        viewportCanvas.blocksRaycasts = contentCanvas.blocksRaycasts;
+        if (contentCanvas == null || pinnedCanvas == null || viewportCanvas == null) return;
+        float alpha = contentCanvas.alpha;
+        bool interactable = contentCanvas.interactable;
+        bool blocks = contentCanvas.blocksRaycasts && content.gameObject.activeSelf;
+        if (pinnedCanvas.alpha != alpha) pinnedCanvas.alpha = alpha;
+        if (pinnedCanvas.interactable != interactable) pinnedCanvas.interactable = interactable;
+        if (pinnedCanvas.blocksRaycasts != blocks) pinnedCanvas.blocksRaycasts = blocks;
+        if (viewportCanvas.interactable != interactable) viewportCanvas.interactable = interactable;
+        if (viewportCanvas.blocksRaycasts != blocks) viewportCanvas.blocksRaycasts = blocks;
         if (pinnedRoot.gameObject.activeSelf != content.gameObject.activeSelf)
             pinnedRoot.gameObject.SetActive(content.gameObject.activeSelf);
     }
@@ -659,97 +579,62 @@ internal sealed class DialogueActionScrollLayout : MonoBehaviour
 [HarmonyPatch(typeof(DialogBox), "DrawUpperButtons")]
 internal static class DialogueActionDrawPatch
 {
-    private static readonly FieldInfo ButtonLayoutField =
-        AccessTools.Field(typeof(DialogBox), "buttonOptionsLayoutGroup");
-
     private static void Prefix(
         DialogBox __instance,
-        List<UpperButtonOption> upperButtonOptions)
+        List<UpperButtonOption> upperButtonOptions, LayoutGroup ___buttonOptionsLayoutGroup, out int __state)
     {
+        __state = 0;
         upperButtonOptions.RemoveAll(option =>
             option is FrameworkUpperButtonOption);
         upperButtonOptions.AddRange(DialogueActions.BuildOptions(__instance));
 
-        var content = (LayoutGroup?)ButtonLayoutField.GetValue(__instance);
+        var content = ___buttonOptionsLayoutGroup;
         if (content != null)
+        {
             DialogueActionScrollLayout.Ensure(content);
+            __state = content.transform.childCount;
+        }
     }
 
-    private static void Postfix(DialogBox __instance)
+    private static void Postfix(LayoutGroup ___buttonOptionsLayoutGroup,
+        List<UpperButtonOption> upperButtonOptions, int __state, bool __runOriginal)
     {
-        var content = (LayoutGroup?)ButtonLayoutField.GetValue(__instance);
-        if (content != null)
-            DialogueActions.RemoveReplacedNativeButtons(__instance, content);
-        DialogueActionContentMarker? marker =
-            content?.GetComponent<DialogueActionContentMarker>();
-        marker?.Layout.PinLeaveButton();
+        if (__runOriginal && ___buttonOptionsLayoutGroup != null)
+            ___buttonOptionsLayoutGroup.GetComponent<DialogueActionContentMarker>()?.Layout.BindButtons(upperButtonOptions, __state);
     }
 }
 
 [HarmonyPatch(typeof(DialogBox), "Update")]
 internal static class DialogueActionScrollInputPatch
 {
-    private sealed class ArrowState
+    private static void Prefix(DialogBox __instance, LayoutGroup ___buttonOptionsLayoutGroup,
+        Button ___pageUpArrow, Button ___pageDownArrow, out Button? __state)
     {
-        internal Button Up = null!;
-        internal Button Down = null!;
-        internal bool UpInteractable;
-        internal bool DownInteractable;
+        __state = default;
+        if (!__instance.isOpen) return;
+        float wheel = Input.GetAxisRaw("Mouse ScrollWheel");
+        if (wheel == 0f || ___buttonOptionsLayoutGroup == null) return;
+        var marker = ___buttonOptionsLayoutGroup.GetComponent<DialogueActionContentMarker>();
+        if (marker == null || marker.Layout == null || !marker.Layout.IsActionMenuVisible) return;
+        Button arrow = wheel > 0f ? ___pageUpArrow : ___pageDownArrow;
+        if (arrow == null || !arrow.interactable) return;
+        __state = arrow;
+        arrow.interactable = false;
     }
 
-    private static readonly FieldInfo ButtonLayoutField =
-        AccessTools.Field(typeof(DialogBox), "buttonOptionsLayoutGroup");
-    private static readonly FieldInfo PageUpField =
-        AccessTools.Field(typeof(DialogBox), "pageUpArrow");
-    private static readonly FieldInfo PageDownField =
-        AccessTools.Field(typeof(DialogBox), "pageDownArrow");
-
-    private static void Prefix(DialogBox __instance, out ArrowState? __state)
+    private static void Finalizer(Button? __state)
     {
-        __state = null;
-        var content = (LayoutGroup?)ButtonLayoutField.GetValue(__instance);
-        DialogueActionScrollLayout? layout = content?
-            .GetComponent<DialogueActionContentMarker>()?.Layout;
-        if (layout == null || !layout.IsActionMenuVisible)
-            return;
-
-        var up = (Button?)PageUpField.GetValue(__instance);
-        var down = (Button?)PageDownField.GetValue(__instance);
-        if (up == null || down == null)
-            return;
-
-        __state = new ArrowState
-        {
-            Up = up,
-            Down = down,
-            UpInteractable = up.interactable,
-            DownInteractable = down.interactable
-        };
-        up.interactable = false;
-        down.interactable = false;
-    }
-
-    private static void Postfix(ArrowState? __state)
-    {
-        if (__state?.Up != null)
-            __state.Up.interactable = __state.UpInteractable;
-        if (__state?.Down != null)
-            __state.Down.interactable = __state.DownInteractable;
+        if (__state != null) __state.interactable = true;
     }
 }
 
 [HarmonyPatch(typeof(DialogBox), "UpdateContinueOnlyModeExclusion")]
 internal static class DialogueActionContinueOnlyPatch
 {
-    private static readonly FieldInfo ButtonLayoutField =
-        AccessTools.Field(typeof(DialogBox), "buttonOptionsLayoutGroup");
-
-    private static void Postfix(DialogBox __instance)
+    private static void Postfix(DialogBox __instance, LayoutGroup ___buttonOptionsLayoutGroup, Button ___talkButton)
     {
-        var layout = (LayoutGroup?)ButtonLayoutField.GetValue(__instance);
-        if (layout == null)
-            return;
-
-        DialogueActions.RestoreContinueOnlyButtons(__instance, layout);
+        if (__instance.endDialogQueued || ___buttonOptionsLayoutGroup == null || ___talkButton == null ||
+            ___talkButton.GetComponentInChildren<TextMeshProUGUI>()?.text != "Continue") return;
+        ___buttonOptionsLayoutGroup.GetComponent<DialogueActionContentMarker>()?.Layout.RestoreContinueOnlyButtons();
     }
 }

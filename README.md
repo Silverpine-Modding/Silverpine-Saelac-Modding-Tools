@@ -4,7 +4,7 @@ Shared BepInEx framework services for extensible Silverpine mods.
 
 Created by **Saelac and ChatGPT**.
 
-**Current version:** 1.15.0
+**Current version:** 1.15.1
 
 ## Recognizing racial traits on NPCs (1.15.0+)
 
@@ -203,7 +203,9 @@ dotnet build Tests/RacialTraits/MonoRuntime/RacialTraits.Mono.csproj -c Release
 dotnet run --project Tests/RacialTraits/MonoRuntime/Host/Host.csproj -c Release -- "<Silverpine installation directory>" "Tests/RacialTraits/MonoRuntime/bin/Release/net48/RacialTraits.Mono.exe"
 ```
 
-The embedded test host has no Unity graphics engine; unresolved Unity internal
+The embedded test host also checks installation of the framework's other Harmony
+hooks against the game assemblies. It has no scene assets or Unity graphics
+engine and supplies an empty prefab catalog; unresolved Unity internal
 call warnings can occur there. Live GUI rendering and clicks still require an
 in-game check. Neither test suite changes installed definitions or player saves.
 
@@ -421,19 +423,19 @@ Silverpine.ModdingTools
 Framework API version documented here:
 
 ```text
-ModdingTools 1.13.1
+ModdingTools 1.15.1
 ```
 
 ## Installation
 
 1. Install BepInEx 5 for Silverpine.
-2. Download and extract `ModdingTools-1.13.1.zip` from the GitHub release.
+2. Download and extract the complete `ModdingTools-<version>.zip` from the GitHub release.
 3. Place the extracted files together under
    `BepInEx/plugins/ModdingTools/`.
 4. Remove older duplicate copies of `ModdingTools.dll` elsewhere under
    `BepInEx/plugins/`.
-5. Start Silverpine and confirm BepInEx loads **Modding Tools Menu 1.13.1** and
-   **Modding Tools Legacy GUID Compatibility 1.13.1**.
+5. Start Silverpine and confirm BepInEx loads **Modding Tools Menu** and
+   **Modding Tools Legacy GUID Compatibility** with the same version number.
 
 The complete ZIP contains `ModdingTools.dll`, the shared
 `Newtonsoft.Json.dll`, this README, and the Silverpine plugin-lifetime
@@ -608,6 +610,9 @@ private void RegisterSaveState(ModContext context)
 Newer payloads are not downgraded. Failed migrations/captures retain previous
 payloads. Missing owners' data is retained when the save is written again.
 `Reset` runs before each load, including old saves without extension data.
+Providers registered during native loading restore after the load succeeds.
+Reusing a slot for a world with no mod data replaces an old companion with a
+matching empty one and retains the previous companion as `.bak`.
 `ModSaveData.Loaded` fires after restores, and `Saved` after companion writing.
 These hooks survive bootstrap-host destruction.
 
@@ -642,7 +647,8 @@ Other features continue initializing. Consumers can check
 `FrameworkDiagnostics.IsFeatureAvailable(featureId)` before offering optional
 behavior. IDs are `menus.main`, `menus.inventory`, `prefabs`, `construction`,
 `audio`, `audio.dialogue`, `dialogue.actions`, `dialogue.prompts`, `save-data`,
-`visuals.tiles`, `construction.tile-visuals`, and `runtime`.
+`visuals.tiles`, `construction.tile-visuals`, `construction.shortcuts`,
+`character.racial-traits`, and `runtime`.
 `FrameworkDiagnostics.Report(ownerId, operation, exception)` adds a contained
 failure to the status view without logging every frame.
 
@@ -657,11 +663,12 @@ dotnet run --project Tests/FrameworkChecks.csproj -c Release `
   "C:\path\to\Silverpine" "C:\path\to\older\ModdingTools.dll"
 ```
 
-The checks compare public/protected APIs and GUIDs and exercise session,
-registration, audio-wait, and save-data failure paths. Native UI positioning,
+The checks compare public/protected APIs and GUIDs, verify installed consumer
+references, and exercise session, registration, audio, dialogue, construction
+and save-data failure paths. Native UI positioning,
 world-picker interaction, and Unity audio playback also need an in-game check.
 
-The isolated tile-refresh lifecycle harness links the production service and
+The isolated lifecycle harness links the production tile-refresh, prefab and
 runtime source against small Unity test doubles (no game installation needed):
 
 ```powershell
@@ -669,7 +676,7 @@ dotnet run --project Tests/TileVisualHost/TileVisualHostChecks.csproj -c Release
 ```
 
 It exercises destroyed-host recovery, canceled coroutines, overlapping callers,
-water-effect ownership across host replacement, and shutdown guards. It does
+water-effect ownership, prefab restoration, alias cleanup, and shutdown guards. It does
 not run Unity or Harmony; terrain visuals still require in-game validation.
 
 This document is sufficient to add a consumer entry without access to the
@@ -1420,6 +1427,8 @@ Registry rules:
 
 - Owner IDs and prefab names must be non-empty.
 - Prefab names are globally unique and checked without regard to letter case.
+- Register each template under one current name. Use `RegisterAlias` for
+  previous save names instead of registering the same object twice.
 - Names cannot contain spaces or `(` because Silverpine truncates those
   characters when deriving a save prefab name.
 - Registration makes the template inactive, gives it

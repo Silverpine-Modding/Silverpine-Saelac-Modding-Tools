@@ -259,61 +259,23 @@ public static class ConstructionMenu
         if (snapshots.Count == 0)
             return Array.Empty<ConstructionCategoryRegistration>();
 
-        string? duplicateId = snapshots
-            .GroupBy(value => value.Id, StringComparer.OrdinalIgnoreCase)
-            .FirstOrDefault(group => group.Count() > 1)?.Key;
-        if (duplicateId != null)
-            throw new ArgumentException(
-                $"Construction category ID '{duplicateId}' occurs more than " +
-                "once in the same registration batch.",
-                nameof(definitions));
-        string? duplicateLabel = snapshots
-            .GroupBy(value => value.Label, StringComparer.OrdinalIgnoreCase)
-            .FirstOrDefault(group => group.Count() > 1)?.Key;
-        if (duplicateLabel != null)
-            throw new ArgumentException(
-                $"Construction category label '{duplicateLabel}' occurs more " +
-                "than once in the same registration batch.",
-                nameof(definitions));
-
-        for (int left = 0; left < snapshots.Count; left++)
+        var stagedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var tokens = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var snapshot in snapshots)
         {
-            for (int right = left + 1; right < snapshots.Count; right++)
-            {
-                if (!CategoryTokensOverlap(snapshots[left], snapshots[right]))
-                    continue;
-                throw new ArgumentException(
-                    $"Construction categories '{snapshots[left].Id}' and " +
-                    $"'{snapshots[right].Id}' have an ambiguous ID or label.",
-                    nameof(definitions));
-            }
+            if (!stagedIds.Add(snapshot.Id) || !tokens.TryAdd(snapshot.Id, snapshot.Id) ||
+                (!string.Equals(snapshot.Id, snapshot.Label, StringComparison.OrdinalIgnoreCase) &&
+                 !tokens.TryAdd(snapshot.Label, snapshot.Id)))
+                throw new ArgumentException($"Duplicate or ambiguous construction category '{snapshot.Id}' / '{snapshot.Label}'.", nameof(definitions));
+            if (Categories.TryGetValue(snapshot.Id, out var existing) &&
+                !string.Equals(existing.OwnerId, ownerId, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"Construction category ID '{snapshot.Id}' is already owned by '{existing.OwnerId}'.");
         }
-
-        var stagedIds = snapshots
-            .Select(value => value.Id)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (ConstructionCategoryDefinition snapshot in snapshots)
+        foreach (var existing in Categories.Values)
         {
-            if (Categories.TryGetValue(
-                    snapshot.Id,
-                    out ConstructionCategoryRegistration existing) &&
-                !string.Equals(
-                    existing.OwnerId,
-                    ownerId,
-                    StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException(
-                    $"Construction category ID '{snapshot.Id}' is already " +
-                    $"owned by '{existing.OwnerId}'.");
-
-            ConstructionCategoryRegistration? tokenConflict = Categories.Values
-                .FirstOrDefault(value =>
-                    !stagedIds.Contains(value.Id) &&
-                    CategoryTokensOverlap(value.Definition, snapshot));
-            if (tokenConflict != null)
-                throw new InvalidOperationException(
-                    $"Construction category '{snapshot.Id}' has an ID or " +
-                    $"label already used by '{tokenConflict.OwnerId}' as " +
-                    $"'{tokenConflict.Id}'.");
+            if (stagedIds.Contains(existing.Id)) continue;
+            if (tokens.TryGetValue(existing.Id, out var conflict) || tokens.TryGetValue(existing.Label, out conflict))
+                throw new InvalidOperationException($"Construction category '{conflict}' conflicts with '{existing.Id}' owned by '{existing.OwnerId}'.");
         }
 
         var registrations = new List<ConstructionCategoryRegistration>(
@@ -410,6 +372,7 @@ public static class ConstructionMenu
         SerializablePrefabOptions? options = null)
     {
         Validate(definition);
+        ownerId = NormalizeOwnerId(ownerId);
         SerializablePrefabOptions prefabOptions =
             options?.Snapshot() ?? new SerializablePrefabOptions();
         prefabOptions.RequireNpcVisibleObject = true;
@@ -510,71 +473,47 @@ public static class ConstructionMenu
     internal static ConstructionCategoryView CreateCategoryView(
         IReadOnlyList<ConstructionDisplayItem> items)
     {
-        var evaluated = new List<(ConstructionCategoryRegistration Registration,
-            bool Visible)>();
-        foreach (ConstructionCategoryRegistration registration in Categories.Values)
+        var byToken = new Dictionary<string, ConstructionCategoryRegistration>(StringComparer.OrdinalIgnoreCase);
+        var visible = new HashSet<ConstructionCategoryRegistration>();
+        foreach (var registration in Categories.Values.ToArray())
         {
-            bool visible;
+            byToken[registration.Id] = byToken[registration.Label] = registration;
             try
             {
-                visible = registration.Definition.IsVisible?.Invoke() ?? true;
+                if ((registration.Definition.IsVisible?.Invoke() ?? true) && registration.IsRegistered)
+                    visible.Add(registration);
             }
             catch (Exception exception)
             {
-                Plugin.Log.LogError(
-                    $"Construction category visibility check " +
-                    $"'{registration.Id}' failed: {exception}");
-                visible = false;
+                Plugin.Log.LogError($"Construction category visibility check '{registration.Id}' failed: {exception}");
             }
-            evaluated.Add((registration, visible));
         }
 
-        var visibleItems = items
-            .Where(item =>
+        var visibleItems = new List<ConstructionDisplayItem>(items.Count);
+        var populated = new HashSet<ConstructionCategoryRegistration>();
+        var implicitNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in items)
+        {
+            if (byToken.TryGetValue(item.Category, out var category))
             {
-                var explicitMatch = evaluated.FirstOrDefault(value =>
-                    CategoryMatches(value.Registration, item.Category));
-                return explicitMatch.Registration == null || explicitMatch.Visible;
-            })
-            .ToList();
-        var displayCategories = new List<ConstructionDisplayCategory>
+                if (!visible.Contains(category)) continue;
+                populated.Add(category);
+                item.CategoryLabel = category.Label;
+            }
+            else if (!string.IsNullOrWhiteSpace(item.Category)) implicitNames.Add(item.Category);
+            visibleItems.Add(item);
+        }
+        var displayCategories = new List<ConstructionDisplayCategory> { ConstructionDisplayCategory.All };
+        foreach (var category in visible.OrderBy(c => c.Order).ThenBy(c => c.Label, StringComparer.OrdinalIgnoreCase))
         {
-            ConstructionDisplayCategory.All
-        };
-
-        foreach (var value in evaluated
-                     .Where(value => value.Visible)
-                     .OrderBy(value => value.Registration.Order)
-                     .ThenBy(
-                         value => value.Registration.Label,
-                         StringComparer.OrdinalIgnoreCase))
-        {
-            bool hasItems = visibleItems.Any(item =>
-                CategoryMatches(value.Registration, item.Category));
-            if (!hasItems && !value.Registration.ShowWhenEmpty)
-                continue;
+            if (!category.ShowWhenEmpty && !populated.Contains(category)) continue;
             displayCategories.Add(new ConstructionDisplayCategory
             {
-                Key = value.Registration.Id,
-                Label = value.Registration.Label,
-                Order = value.Registration.Order,
-                Registration = value.Registration
+                Key = category.Id, Label = category.Label, Order = category.Order, Registration = category
             });
         }
-
-        foreach (string category in visibleItems
-                     .Select(item => item.Category)
-                     .Where(value => !string.IsNullOrWhiteSpace(value))
-                     .Distinct(StringComparer.OrdinalIgnoreCase)
-                     .Where(value => !evaluated.Any(categoryValue =>
-                         CategoryMatches(categoryValue.Registration, value)))
-                     .OrderBy(value => value, StringComparer.OrdinalIgnoreCase))
-            displayCategories.Add(new ConstructionDisplayCategory
-            {
-                Key = category,
-                Label = category,
-                Order = int.MaxValue
-            });
+        foreach (string name in implicitNames.OrderBy(value => value, StringComparer.OrdinalIgnoreCase))
+            displayCategories.Add(new ConstructionDisplayCategory { Key = name, Label = name, Order = int.MaxValue });
 
         return new ConstructionCategoryView
         {
@@ -657,23 +596,19 @@ public static class ConstructionMenu
             materials
         });
 
-        string nativeName = (string?)NativeName.GetValue(native) ?? "Construction";
-        Sprite? nativePreview = (Sprite?)NativeIcon.GetValue(native);
         string suffix = (string?)NativeSuffix.GetValue(native) ?? "";
-        Action nativeCallback = (Action?)NativeCallback.GetValue(native) ??
-            throw new InvalidOperationException(
-                "Silverpine construction callback was unavailable.");
 
         return new ConstructionDisplayItem
         {
             Id = definition.Id,
             Name = string.IsNullOrWhiteSpace(definition.Label)
-                ? nativeName
+                ? (string?)NativeName.GetValue(native) ?? "Construction"
                 : definition.Label,
             Category = definition.Category,
             Suffix = suffix,
-            Preview = definition.Preview ?? nativePreview,
-            Callback = definition.StartPlacement ?? nativeCallback,
+            Preview = definition.Preview != null ? definition.Preview : (Sprite?)NativeIcon.GetValue(native),
+            Callback = definition.StartPlacement ?? (Action?)NativeCallback.GetValue(native) ??
+                throw new InvalidOperationException("Silverpine construction callback was unavailable."),
             Order = definition.Order,
             OwnerId = entry.OwnerId
         };
@@ -743,26 +678,6 @@ public static class ConstructionMenu
         return ownerId.Trim();
     }
 
-    private static bool CategoryMatches(
-        ConstructionCategoryRegistration registration,
-        string category) =>
-        string.Equals(
-            registration.Id,
-            category,
-            StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(
-            registration.Label,
-            category,
-            StringComparison.OrdinalIgnoreCase);
-
-    private static bool CategoryTokensOverlap(
-        ConstructionCategoryDefinition left,
-        ConstructionCategoryDefinition right) =>
-        string.Equals(left.Id, right.Id, StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(left.Id, right.Label, StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(left.Label, right.Id, StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(left.Label, right.Label, StringComparison.OrdinalIgnoreCase);
-
     private static string ClassifyBaseCategory(string? name)
     {
         string value = name ?? "";
@@ -808,7 +723,7 @@ public static class ConstructionPlacement
             throw new ArgumentException(
                 "Grid placement requires a preview sprite.",
                 nameof(placement));
-        if (placement.Range <= 0f)
+        if (placement.Range <= 0f || float.IsNaN(placement.Range) || float.IsInfinity(placement.Range))
             throw new ArgumentOutOfRangeException(
                 nameof(placement),
                 "Grid placement range must be positive.");
@@ -835,6 +750,7 @@ public static class ConstructionPlacement
     {
         // Wait out the menu click that selected the construction.
         yield return null;
+        if (generation != placementGeneration) yield break;
 
         var previewObject = new GameObject("ModdingToolsGridPlacementPreview");
         SpriteRenderer renderer = previewObject.AddComponent<SpriteRenderer>();
@@ -846,15 +762,15 @@ public static class ConstructionPlacement
 
         try
         {
-            while (generation == placementGeneration &&
-                   !Input.GetKeyUp(KeyCode.Mouse0))
+            while (generation == placementGeneration)
             {
-                if (Input.anyKey && !Input.GetKey(KeyCode.Mouse0))
+                if (Input.GetKeyDown(KeyCode.Escape) || (Input.anyKey && !Input.GetKey(KeyCode.Mouse0)))
                     yield break;
-                if (Camera.main == null || Player.Instance == null)
+                var camera = Camera.main;
+                if (camera == null || Player.Instance == null || (PauseMenuManager.Instance != null && PauseMenuManager.Instance.open))
                     yield break;
 
-                Vector3 mouseWorld = Camera.main
+                Vector3 mouseWorld = camera
                     .ScreenToWorldPoint(Input.mousePosition)
                     .ZeroOutZ();
                 Vector3 playerPosition = Player.Instance.transform.position
@@ -869,6 +785,8 @@ public static class ConstructionPlacement
                 candidateValid = placement.IsValidTarget(candidate) &&
                     (!placement.RequiresLineOfSight ||
                      TurfCollider.CanSeePlayer(candidate));
+                // Recompute position and validity on the actual release frame.
+                if (Input.GetKeyUp(KeyCode.Mouse0)) break;
 
                 previewObject.transform.position = new Vector3(
                     candidate.x,
@@ -900,6 +818,8 @@ internal sealed class ConstructionDisplayItem
     internal string Id = "";
     internal string Name = "";
     internal string Category = "";
+    internal string CategoryLabel = "";
+    internal GUIContent? Tooltip;
     internal string Suffix = "";
     internal string OwnerId = "";
     internal int Order;
@@ -995,22 +915,44 @@ internal static class ConstructionRadialInterceptPatch
 [HarmonyPatch(typeof(Player), "Update")]
 internal static class ConstructionShortcutPatch
 {
-    // Return false only when we consume the shortcut, so closing the window
-    // cannot also move the player or invoke a native ability in the same frame.
-    private static bool Prefix(Player __instance)
+    private static bool Prefix(Player __instance, ref bool ___movementBlock)
     {
-        if (!ReferenceEquals(__instance, Player.Instance) ||
-            Plugin.ConstructionShortcutEnabled?.Value != true)
-            return true;
+        // Silverpine can clear the startup host without loading another scene.
+        // Use this existing player tick only for the first safe frame after teardown.
+        if (FrameworkRuntime.RestorePending) FrameworkRuntime.RestoreServices();
+        if (!ReferenceEquals(__instance, Player.Instance)) return true;
+        if (AllowPlayerUpdate(__instance)) return true;
+
+        // Native Update checks forced movement and stun turns *before* the
+        // usual input block. Ignore menu keystrokes but retain key-up bookkeeping.
+        var settings = SettingsUI.Instance;
+        if (___movementBlock && settings != null &&
+            (Input.GetKeyUp(settings.upKeyCode) || Input.GetKeyUp(settings.downKeyCode) ||
+             Input.GetKeyUp(settings.leftKeyCode) || Input.GetKeyUp(settings.rightKeyCode)))
+            ___movementBlock = false;
+        return false;
+    }
+
+    internal static bool BlocksGameplay(bool session, bool worldPicker, bool construction, bool search) =>
+        (session && !worldPicker) || construction || search;
+
+    private static bool AllowPlayerUpdate(Player __instance)
+    {
+        bool construction = ConstructionMenuWindow.IsOpen;
+        bool session = InventoryModTools.HasActiveToolSession;
+        PauseMenuManager? manager = PauseMenuManager.Instance;
+        bool blocked = BlocksGameplay(session, session && InventoryModTools.IsCollectingWorldInput,
+            construction, manager != null && manager.open && InventoryModTools.IsSearchFocused);
+        if (Plugin.ConstructionShortcutEnabled?.Value != true)
+            return !blocked;
         KeyCode key = Plugin.ConstructionShortcut?.Value ?? KeyCode.None;
         if (key == KeyCode.None || !Input.GetKeyDown(key))
-            return true;
+            return !blocked;
 
-        PauseMenuManager manager = PauseMenuManager.Instance;
         bool restricted = __instance.dead || manager == null ||
             MainMenuUI.Instance == null || MainMenuUI.Instance.otherUI == null ||
             !MainMenuUI.Instance.otherUI.gameObject.activeInHierarchy ||
-            manager.exclusiveMode || InventoryModTools.HasActiveToolSession ||
+            manager.exclusiveMode || session ||
             InventoryModTools.IsEmergencyRecoveryFrame ||
             (ActionQueue.Instance != null && ActionQueue.Instance.turnBeingProcessed) ||
             (DialogBox.Instance != null && DialogBox.Instance.isOpen) ||
@@ -1020,9 +962,9 @@ internal static class ConstructionShortcutPatch
             InventoryModTools.IsSearchFocused ||
             (SaveUI.Instance != null && SaveUI.Instance.IsSaveNameInputFieldFocused()) ||
             IsTextInputFocused();
-        if (!CanToggle(ConstructionMenuWindow.IsOpen, restricted, typing,
+        if (!CanToggle(construction, restricted, typing,
                 __instance.IsInputBlocked(), manager != null && manager.open))
-            return true;
+            return !blocked;
 
         try
         {
@@ -1048,7 +990,7 @@ internal static class ConstructionShortcutPatch
         bool inputBlocked, bool pauseMenuOpen) =>
         !restricted && !typing && (menuOpen || !inputBlocked || pauseMenuOpen);
 
-    private static bool IsTextInputFocused()
+    internal static bool IsTextInputFocused()
     {
         GameObject? selected = EventSystem.current?.currentSelectedGameObject;
         return selected != null &&
@@ -1078,6 +1020,10 @@ internal sealed class ConstructionMenuWindow : MonoBehaviour
 
     private readonly List<ConstructionDisplayItem> allItems = new();
     private readonly List<ConstructionDisplayCategory> categories = new();
+    private readonly List<ConstructionDisplayItem> filtered = new();
+    private string[] categoryLabels = Array.Empty<string>();
+    private int cachedCategory = -1;
+    private string? cachedQuery;
     private Vector2 scroll;
     private Vector2 categoryScroll;
     private string search = "";
@@ -1115,9 +1061,11 @@ internal sealed class ConstructionMenuWindow : MonoBehaviour
                 categories.Count - 1)].Key;
         ConstructionCategoryView view = ConstructionMenu.CreateCategoryView(items);
         allItems.Clear();
-        allItems.AddRange(view.Items);
+        allItems.AddRange(view.Items.OrderBy(item => item.Order).ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase));
         categories.Clear();
         categories.AddRange(view.Categories);
+        categoryLabels = categories.Select(value => value.Label).ToArray();
+        cachedCategory = -1;
         selectedCategory = categories.FindIndex(value =>
             string.Equals(
                 value.Key,
@@ -1204,7 +1152,7 @@ internal sealed class ConstructionMenuWindow : MonoBehaviour
         selectedCategory = GUI.SelectionGrid(
             new Rect(0f, 0f, categoryGridWidth, categoryContentHeight),
             selectedCategory,
-            categories.Select(value => value.Label).ToArray(),
+            categoryLabels,
             categoryColumns,
             categoryStyle!);
         GUI.EndScrollView();
@@ -1223,7 +1171,17 @@ internal sealed class ConstructionMenuWindow : MonoBehaviour
 
         float cardWidth =
             (content.width - CardGap * (Columns - 1)) / Columns;
-        for (int index = 0; index < visible.Count; index++)
+        // Keep the same controls during a mouse capture. Otherwise draw
+        // only the viewport plus a guard row for scrolling and clipping.
+        int first = Mathf.Max(0, Mathf.FloorToInt(scroll.y / (CardHeight + CardGap)) - 1) * Columns;
+        int end = Mathf.Min(visible.Count, (Mathf.CeilToInt((scroll.y + viewport.height) / (CardHeight + CardGap)) + 1) * Columns);
+        if (GUIUtility.hotControl == 0 || GUIUtility.hotControl != capturedBuildControl || !hasRange)
+        {
+            firstCard = first;
+            lastCard = end;
+            hasRange = true;
+        }
+        for (int index = firstCard; index < Math.Min(lastCard, visible.Count); index++)
         {
             int row = index / Columns;
             int column = index % Columns;
@@ -1242,6 +1200,10 @@ internal sealed class ConstructionMenuWindow : MonoBehaviour
         GUI.EndScrollView();
     }
 
+    private bool hasRange;
+    private int capturedBuildControl;
+    private int firstCard, lastCard;
+
     private List<ConstructionDisplayItem> FilteredItems()
     {
         ConstructionDisplayCategory category = categories.Count == 0
@@ -1250,36 +1212,35 @@ internal sealed class ConstructionMenuWindow : MonoBehaviour
                 selectedCategory,
                 0,
                 categories.Count - 1)];
-        string query = (search ?? "").Trim();
-        return allItems
-            .Where(item =>
-                category.Matches(item.Category))
-            .Where(item =>
-                query.Length == 0 ||
-                item.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0 ||
+        if (cachedCategory == selectedCategory && cachedQuery == search) return filtered;
+        cachedCategory = selectedCategory;
+        hasRange = false;
+        cachedQuery = search;
+        string query = search.Trim();
+        scroll = Vector2.zero;
+        filtered.Clear();
+        foreach (var item in allItems)
+        {
+            if (!category.Matches(item.Category)) continue;
+            if (query.Length == 0 || item.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0 ||
                 item.Suffix.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0 ||
                 item.Category.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                categories.Any(value =>
-                    !value.IsAll &&
-                    value.Matches(item.Category) &&
-                    value.Label.IndexOf(
-                        query,
-                        StringComparison.OrdinalIgnoreCase) >= 0))
-            .OrderBy(item => item.Order)
-            .ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
-            .ToList();
+                item.CategoryLabel.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                filtered.Add(item);
+        }
+        return filtered;
     }
 
     private void DrawCard(Rect card, ConstructionDisplayItem item)
     {
-        GUI.Box(card, new GUIContent("", item.Suffix));
+        GUI.Box(card, item.Tooltip ??= new GUIContent("", item.Suffix));
         Rect previewBounds = new(
             card.x + 14f,
             card.y + 16f,
             150f,
             150f);
         GUI.Box(previewBounds, GUIContent.none);
-        if (item.Preview != null && item.Preview.texture != null)
+        if (Event.current.type == EventType.Repaint && item.Preview != null && item.Preview.texture != null)
             DrawSprite(item.Preview, new Rect(
                 previewBounds.x + 8f,
                 previewBounds.y + 8f,
@@ -1296,10 +1257,13 @@ internal sealed class ConstructionMenuWindow : MonoBehaviour
             new Rect(textX, card.y + 50f, textWidth, 82f),
             item.Suffix,
             detailStyle!);
+        int previousControl = GUIUtility.hotControl;
         if (GUI.Button(
                 new Rect(textX, card.yMax - 47f, textWidth, 34f),
                 "Build"))
             Select(item);
+        if (previousControl == 0 && GUIUtility.hotControl != 0)
+            capturedBuildControl = GUIUtility.hotControl;
     }
 
     private void Select(ConstructionDisplayItem item)
@@ -1389,6 +1353,8 @@ internal sealed class ConstructionMenuWindow : MonoBehaviour
 
     private static void DrawSprite(Sprite sprite, Rect bounds)
     {
+        // Unity cannot provide a rectangular texture region for tight atlases.
+        if (sprite.packed && sprite.packingMode == SpritePackingMode.Tight) return;
         Rect source = sprite.textureRect;
         Texture texture = sprite.texture;
         float scale = Mathf.Min(

@@ -5,8 +5,12 @@ using System.Runtime.CompilerServices;
 
 namespace UnityEngine
 {
+    public enum HideFlags { None, HideAndDontSave }
+    public struct Vector3 { }
+    public struct Quaternion { }
     public class Object
     {
+        public static GameObject Instantiate(GameObject source, Vector3 position, Quaternion rotation) => new(source.name);
         internal bool Destroyed;
         public static bool operator ==(Object? left, Object? right) =>
             ReferenceEquals(left, right) || ((ReferenceEquals(left, null) || left.Destroyed) &&
@@ -53,6 +57,9 @@ namespace UnityEngine
         public string name;
         public Transform transform;
         public bool activeInHierarchy = true;
+        public bool activeSelf => activeInHierarchy;
+        public HideFlags hideFlags;
+        public T? GetComponent<T>() where T : class => Components.OfType<T>().FirstOrDefault();
         public GameObject(string name) { Created++; this.name = name; transform = new Transform(this); }
         public void SetActive(bool active) => activeInHierarchy = active;
         public T AddComponent<T>() where T : Component, new()
@@ -63,6 +70,11 @@ namespace UnityEngine
             return component;
         }
         public T[] GetComponents<T>() => Components.OfType<T>().ToArray();
+        public void GetComponents<T>(List<T> results)
+        {
+            results.Clear();
+            foreach (var component in Components) if (component is T match) results.Add(match);
+        }
     }
     public class Transform : IEnumerable<Transform>
     {
@@ -70,6 +82,8 @@ namespace UnityEngine
         public string name => gameObject.name;
         private Transform? owner;
         private readonly List<Transform> children = new();
+        public int childCount => children.Count;
+        public Transform GetChild(int index) => children[index];
         public Transform(GameObject gameObject) => this.gameObject = gameObject;
         public Transform? parent
         {
@@ -122,6 +136,12 @@ namespace UnityEngine.SceneManagement
 }
 namespace HarmonyLib
 {
+    public sealed class CodeInstruction
+    {
+        public System.Reflection.Emit.OpCode opcode;
+        public object? operand;
+        public bool Calls(MethodInfo method) => Equals(operand, method);
+    }
     [AttributeUsage(AttributeTargets.Class)]
     public sealed class HarmonyPatch : Attribute { public HarmonyPatch(Type type, string name) { } }
     public sealed class Harmony
@@ -134,13 +154,23 @@ namespace HarmonyLib
     }
     public static class AccessTools
     {
-        public static MethodInfo? Method(Type type, string name) => type.GetMethod(name,
-            BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        private const BindingFlags Flags = BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        public static FieldInfo Field(Type type, string name) => type.GetField(name, Flags)!;
+        public static MethodInfo Method(Type type, string name) => type.GetMethod(name, Flags)!;
+        public static MethodInfo Method(Type type, string name, Type[] parameters) =>
+            type.GetMethod(name, Flags, null, parameters, null)!;
     }
 }
 namespace Silverpine.ModdingTools
 {
-    public static class Plugin { public const string PluginGuid = "tests.framework"; }
+    public static class Plugin { public const string PluginGuid = "tests.framework"; public static readonly LogStub Log = new(); }
+    public sealed class LogStub { public void LogError(string text) => throw new Exception(text); }
+    public sealed class ModRegistration : IDisposable
+    {
+        private readonly Action release;
+        internal ModRegistration(Action action) => release = action;
+        public void Dispose() => release();
+    }
     public static class FrameworkDiagnostics
     {
         public static bool Available = true;
@@ -152,7 +182,13 @@ namespace Silverpine.ModdingTools
             try { action(); } catch (Exception ex) { Report(owner, operation, ex); }
         }
     }
-    public static class ModSaveData { public static void ShowPendingWarning() { } }
+    public static class ModSaveData
+    {
+        public static void ShowPendingWarning() { }
+        public static void ReportMissingPrefab(string name) => throw new Exception(name);
+    }
+    public static class ModAudio { public static AudioStub? Runtime { get; } = new(); }
+    public sealed class AudioStub { public int Restores; public void EnsureHost() => Restores++; }
 }
 public static class Turfs
 {
@@ -171,5 +207,19 @@ public sealed class DeepTileAOHandler : UnityEngine.MonoBehaviour
     private void Initialize() => Initializations++;
 }
 public sealed class PerspectiveWallHandler : UnityEngine.MonoBehaviour { public void UpdateSpriteImmediately() { } }
-public static class SerializationManager { public static void Load() { } }
+public interface INPCVisibleObject { }
+public interface ISerializableMonoBehavior { }
+public sealed class TurfRegistrar : UnityEngine.Component { }
+public static class ObjectPool
+{
+    public static UnityEngine.GameObject Claim(UnityEngine.GameObject source, UnityEngine.Vector3 position) => new(source.name);
+}
+public static class SerializationManager
+{
+    private static readonly Dictionary<string, UnityEngine.GameObject> prefabs = new();
+    public static bool loadingSave;
+    public static UnityEngine.GameObject? GetPrefabFromName(string name) => prefabs.GetValueOrDefault(name);
+    public static void DeserializeSerializable() { }
+    public static void Load() { }
+}
 public class WorldTile { public void Unload() { } }

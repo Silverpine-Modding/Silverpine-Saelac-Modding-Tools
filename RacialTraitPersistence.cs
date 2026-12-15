@@ -19,27 +19,39 @@ internal static class RacialTraitPersistence
 
     internal static void Write(List<StatusEffect> effects, BinaryWriter writer)
     {
-        var native = new List<StatusEffect>();
-        var records = new List<RacialTraitRecord>();
+        List<StatusEffect>? native = null;
+        List<RacialTraitRecord>? records = null;
+        long total = 0;
         for (int position = 0; position < effects.Count; position++)
         {
             StatusEffect effect = effects[position];
+            if (!RacialTraits.TryGet(effect.GetType(), out var registration) && !(effect is UnavailableRacialTrait))
+            {
+                native?.Add(effect);
+                continue;
+            }
+            // Avoid copying and validating every ordinary status list in a world save.
+            native ??= effects.GetRange(0, position);
+            records ??= new List<RacialTraitRecord>();
+            if (records.Count >= MaximumRecords) throw new InvalidDataException("Too many racial-trait records.");
             if (effect is UnavailableRacialTrait missing) records.Add(new RacialTraitRecord
                 { Owner = missing.Record.Owner, RacialId = missing.Record.RacialId, Payload = missing.Record.Payload, Position = position });
-            else if (RacialTraits.TryGet(effect.GetType(), out var registration))
+            else
             {
                 using var memory = new MemoryStream();
                 using var payload = new BinaryWriter(memory);
                 // Do not swallow capture failures and silently remove a trait from a save.
                 effect.Serialize(payload);
                 payload.Flush();
+                if (memory.Length > MaximumPayload || total + memory.Length > MaximumTotalPayload)
+                    throw new InvalidDataException("Invalid racial-trait payload length.");
                 records.Add(new RacialTraitRecord { Owner = registration.OwnerId, RacialId = registration.RacialId, Payload = memory.ToArray(), Position = position });
             }
-            else native.Add(effect);
+            total += records[records.Count - 1].Payload.Length;
         }
+        if (records == null || native == null) { TypeSerializationUtility.SerializeListWithType(effects, writer); return; }
         Validate(records, native.Count);
         TypeSerializationUtility.SerializeListWithType(native, writer);
-        if (records.Count == 0) return; // Byte-for-byte native format when no custom traits are present.
         writer.Write(Marker);
         writer.Write(records.Count);
         foreach (var record in records)

@@ -106,6 +106,15 @@ try
     byte[] second = png.Concat(new byte[] { 1 }).ToArray(), third = png.Concat(new byte[] { 2 }).ToArray();
     var common = Publish();
     var mixed = SharedArtLibrary.Publish("../not-a-path", "../../source.glb", new[] { png, second, png, third });
+    var mixedPaths = SharedArtLibrary.CopyToPack(mixed, Path.Combine(scratch, "mixed-pack"));
+    Check(mixedPaths.Length == 4 && mixedPaths.Distinct().Count() == 3 && mixedPaths[0] == mixedPaths[2],
+        "legacy directional copying deduplicates identical views without changing their order");
+    var tampered = new SharedArtLibrary.Entry { views = mixed.views.ToArray() };
+    tampered.views[3] = "entries/" + mixed.id + ".json";
+    string invalidPack = Path.Combine(scratch, "invalid-pack");
+    Reject<InvalidDataException>(() => SharedArtLibrary.CopyToPack(tampered, invalidPack),
+        "mutated entries cannot import non-image library files");
+    Check(!Directory.Exists(invalidPack), "validation finishes before any directional copy starts");
     var mixedResult = SharedArtApi.Delete(mixed.id);
     Check(mixedResult.DeletedImageCount == 2 && mixedResult.SharedImageCount == 1 &&
         Directory.GetFiles(Path.Combine(SharedArtLibrary.Root, "images")).Length == 1,
@@ -179,6 +188,10 @@ try
     Directory.Move(images, redirected);
     LinkDirectory(images, redirected);
     Reject<InvalidDataException>(() => SharedArtApi.Delete(linked.id), "linked image directory cannot redirect deletion");
+    Reject<InvalidDataException>(() => SharedArtApi.GetViewPath(linked.id), "direct lookup rejects redirected image paths");
+    Reject<InvalidDataException>(() => SharedArtLibrary.CopyToPack(linked, Path.Combine(scratch, "redirected-pack")),
+        "legacy pack copying revalidates previously listed views after a directory redirect");
+    Reject<InvalidDataException>(() => Publish(), "publishing cannot follow an image directory junction");
     Check(File.Exists(Manifest(linked.id)) && Directory.GetFiles(redirected).Length == 1,
         "link rejection preserves both catalog and linked contents");
     Directory.Delete(images); // Only remove the test link, never its target.
@@ -193,6 +206,17 @@ try
     Check(File.Exists(Manifest(linkedTrash.id)) && Directory.GetFileSystemEntries(outsideTrash).Length == 0,
         "recovery link is rejected before any files are copied or removed");
     Directory.Delete(trash);
+
+    Case("lookup");
+    var lookup = Publish();
+    var damaged = SharedArtLibrary.Publish("Broken", "other.png", new[] { second });
+    File.WriteAllText(Manifest(damaged.id), "{");
+    Check(File.Exists(SharedArtApi.GetViewPath(lookup.id)), "direct lookup does not depend on unrelated manifests");
+    Reject<InvalidDataException>(() => SharedArtApi.GetViewPath(damaged.id), "direct lookup rejects damaged manifests");
+    Reject<InvalidDataException>(() => SharedArtLibrary.Publish("Broken", "other.png", new[] { second }),
+        "republishing does not return corrupt existing metadata");
+    Reject<InvalidDataException>(() => SharedArtApi.Publish("Broken", "invalid.png", new byte[] {137,80,78,71,0,0,0,0}),
+        "rejects a truncated PNG signature before writing");
 
     Case("parallel");
     Parallel.For(0, 30, i =>

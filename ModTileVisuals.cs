@@ -18,7 +18,9 @@ public static class ModTileVisuals
     private const int MaximumTiles = 65536;
     private const string HarmonyId = Plugin.PluginGuid + ".feature.visuals.tiles";
     private static readonly MethodInfo? WaterInitialize = AccessTools.Method(typeof(DeepTileAOHandler), "Initialize");
-    private sealed class WaterEdges { internal readonly HashSet<GameObject> Objects = new(); }
+    // Most deep-water cells have no edge objects or existing children.
+    private sealed class WaterEdges { internal HashSet<GameObject>? Objects; }
+    private static readonly HashSet<GameObject> NoChildren = new();
     private static readonly ConditionalWeakTable<DeepTileAOHandler, WaterEdges> waterEdges = new();
     private static WaterEdges EdgesFor(DeepTileAOHandler owner) => waterEdges.GetValue(owner, _ => new WaterEdges());
     private static HashSet<Vector2Int> pending = new();
@@ -99,10 +101,17 @@ public static class ModTileVisuals
         EnsureReady();
         HashSet<Vector2Int> affected = BuildAffected(tiles, includeNeighbors);
         if (affected.Count == 0) return;
-        // Validate the entire union before changing the queue.
-        affected.UnionWith(pending);
-        if (affected.Count > MaximumTiles) throw new ArgumentException("Pending tile refresh exceeds 65,536 cells.", nameof(tiles));
-        pending = affected;
+        // Never copy the growing queue for every tile in a paint stroke.
+        // Only near the limit do we need to count overlaps before committing.
+        if (pending.Count + affected.Count > MaximumTiles)
+        {
+            int total = pending.Count;
+            foreach (var position in affected)
+                if (!pending.Contains(position) && ++total > MaximumTiles)
+                    throw new ArgumentException("Pending tile refresh exceeds 65,536 cells.", nameof(tiles));
+        }
+        if (pending.Count == 0) pending = affected;
+        else pending.UnionWith(affected);
         lastRequestFrame = Time.frameCount;
         if (queued == null) queued = host!.StartCoroutine(FlushWhenReady());
     }
@@ -176,26 +185,35 @@ public static class ModTileVisuals
     private static int RefreshPositions(IEnumerable<Vector2Int> positions)
     {
         var seen = new HashSet<Component>();
+        var snapshot = new List<GameObject>();
+        var grasses = new List<OvergrowthTile>();
+        var waters = new List<DeepTileAOHandler>();
+        var edges = new List<PerspectiveWallHandler>();
         int refreshed = 0;
         foreach (Vector2Int position in positions)
         {
             if (!Turfs.TryGetTurfGameObjects(position, out var objects)) continue;
-            foreach (GameObject item in objects.ToArray())
+            snapshot.Clear();
+            snapshot.AddRange(objects);
+            foreach (GameObject item in snapshot)
             {
                 if (item == null || !item.activeInHierarchy) continue;
-                foreach (OvergrowthTile grass in item.GetComponents<OvergrowthTile>())
+                item.GetComponents(grasses);
+                foreach (OvergrowthTile grass in grasses)
                 {
                     if (grass == null || !grass.isActiveAndEnabled || !seen.Add(grass)) continue;
                     try { grass.Refresh(); refreshed++; }
                     catch (Exception ex) { FrameworkDiagnostics.Report(Plugin.PluginGuid, "refresh grass edges at " + position, ex); }
                 }
-                foreach (DeepTileAOHandler water in item.GetComponents<DeepTileAOHandler>())
+                item.GetComponents(waters);
+                foreach (DeepTileAOHandler water in waters)
                 {
                     if (water == null || !water.isActiveAndEnabled || !seen.Add(water)) continue;
                     try { if (RefreshWater(water)) refreshed++; }
                     catch (Exception ex) { FrameworkDiagnostics.Report(Plugin.PluginGuid, "refresh water edges at " + position, ex.InnerException ?? ex); }
                 }
-                foreach (PerspectiveWallHandler edge in item.GetComponents<PerspectiveWallHandler>())
+                item.GetComponents(edges);
+                foreach (PerspectiveWallHandler edge in edges)
                 {
                     if (edge == null || !edge.isActiveAndEnabled || !seen.Add(edge)) continue;
                     try { edge.UpdateSpriteImmediately(); refreshed++; }
@@ -211,22 +229,26 @@ public static class ModTileVisuals
         // If native Start has not run yet, leave it to initialize itself. The
         // deferred API waits for this, rather than causing a second initialization.
         if (!waterEdges.TryGetValue(owner, out WaterEdges? owned) || owned == null) return false;
-        foreach (GameObject edge in owned.Objects)
+        if (owned.Objects != null)
         {
-            if (edge == null || edge.transform.parent != owner.transform) continue;
-            edge.SetActive(false);
-            UnityEngine.Object.Destroy(edge);
+            foreach (GameObject edge in owned.Objects)
+            {
+                if (edge == null || edge.transform.parent != owner.transform) continue;
+                edge.SetActive(false);
+                UnityEngine.Object.Destroy(edge);
+            }
+            owned.Objects.Clear();
         }
-        owned.Objects.Clear();
         WaterInitialize!.Invoke(owner, null);
         return true;
     }
 
     internal static HashSet<GameObject> BeforeWaterInitialization(DeepTileAOHandler owner)
     {
-        EdgesFor(owner);
+        Transform parent = owner.transform;
+        if (parent.childCount == 0) return NoChildren;
         var before = new HashSet<GameObject>();
-        foreach (Transform child in owner.transform) before.Add(child.gameObject);
+        for (int i = 0; i < parent.childCount; ++i) before.Add(parent.GetChild(i).gameObject);
         return before;
     }
 
@@ -234,8 +256,13 @@ public static class ModTileVisuals
     {
         if (owner == null || before == null) return;
         WaterEdges owned = EdgesFor(owner);
-        foreach (Transform child in owner.transform)
-            if (!before.Contains(child.gameObject) && IsNativeWaterEdgeName(child.name)) owned.Objects.Add(child.gameObject);
+        Transform parent = owner.transform;
+        for (int i = 0; i < parent.childCount; ++i)
+        {
+            var child = parent.GetChild(i);
+            if (!before.Contains(child.gameObject) && IsNativeWaterEdgeName(child.name))
+                (owned.Objects ??= new()).Add(child.gameObject);
+        }
     }
 
     internal static bool IsNativeWaterEdgeName(string name) =>
@@ -253,9 +280,11 @@ internal static class TileVisualWaterTrackingPatch
     }
 
     // Track partial spawns even if native initialization fails, without suppressing its exception.
-    private static void Finalizer(DeepTileAOHandler __instance, HashSet<GameObject>? __state) =>
-        FrameworkDiagnostics.Invoke(Plugin.PluginGuid, "track native water edges", () =>
-            ModTileVisuals.AfterWaterInitialization(__instance, __state));
+    private static void Finalizer(DeepTileAOHandler __instance, HashSet<GameObject>? __state)
+    {
+        try { ModTileVisuals.AfterWaterInitialization(__instance, __state); }
+        catch (Exception ex) { FrameworkDiagnostics.Report(Plugin.PluginGuid, "track native water edges", ex); }
+    }
 }
 
 [HarmonyPatch(typeof(SerializationManager), nameof(SerializationManager.Load))]

@@ -12,6 +12,10 @@
     <Compile Remove="SharedArt\**\*.cs" />
     <Compile Remove="RacialTraits\**\*.cs" />
     <ProjectReference Include="..\ModdingTools.csproj" />
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(SilverpineGameDir)\Silverpine_Data\Managed\Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="Mono.Cecil">
       <HintPath>$(SilverpineGameDir)\BepInEx\core\Mono.Cecil.dll</HintPath>
     </Reference>
